@@ -21,7 +21,7 @@ final class Look {
     private let deepen: Bool
 
     /// 不需要调色的画面(HDR、普通视频、已经调好的)返回 nil
-    /// ponytail: 大疆没在剪过的视频里留下 log 标记,陆地画面只能靠饱和度猜;猜错了有「自动调色」的勾可以去掉
+    /// ponytail: 剪过的大疆视频里没有 log 标记,所以把不太艳的 10-bit 陆地画面都当 log 还原;猜错了有「自动调色」的勾可以去掉
     init?(for asset: AVAsset) {
         guard let track = asset.tracks(withMediaType: .video).first, !track.hasMediaCharacteristic(.containsHDRVideo),
               let format = track.formatDescriptions.first else { return nil }
@@ -109,15 +109,15 @@ private struct Grade {
     init?(_ frames: [Frame], log: Bool) {
         let px = frames.flatMap(\.coarse), detail = frames.flatMap(\.texture), y = px.map(luma)
         let y1 = percentile(y, 1), y50 = percentile(y, 50)
-        // 水下的特征:没有一处是中性或暖色,或者大半个画面红色都没了
-        let warmth = px.map { $0.x / max($0.y, $0.z, 0.02) }, warmest = percentile(warmth, 90)
+        // 水下的特征:连亮的地方都缺红。天空和海面虽然也蓝,但云、浪花、船是白的
+        let warmth = px.map { $0.x / max($0.y, $0.z, 0.02) }
         let cool = mean(px.map { $0.x < min($0.y, $0.z) ? 1 : 0 })
         if log {
-            night = (1 - ramp(y50, 0.19, 0.29)) * (1 - ramp(percentile(y, 10), 0.09, 0.16)) * ramp(cool, 0.05, 0.2)
-            wet = max(1 - ramp(warmest, 0.86, 1.02), ramp(mean(warmth.map { $0 < 0.5 ? 1 : 0 }), 0.45, 0.7), night)
-            flat = 1 - ramp(percentile(px.map { ($0.max() - $0.min()) / max($0.max(), 0.02) }, 95), 0.40, 0.70)
+            night = (1 - ramp(y50, 0.19, 0.29)) * (1 - ramp(percentile(y, 10), 0.09, 0.16)) * ramp(cool, 0.1, 0.3)
+            wet = max(1 - ramp(percentile(warmth, 80, y.map { $0 * $0 * $0 }), 0.72, 0.82), night)
+            flat = 1 - ramp(percentile(px.map { ($0.max() - $0.min()) / max($0.max(), 0.02) }, 95), 0.65, 0.90)
         } else {  // 8-bit 多半是普通视频,只碰明显偏青偏绿的
-            wet = warmest < 0.72 && cool > 0.93 ? 1 : 0
+            wet = percentile(warmth, 90) < 0.72 && cool > 0.93 ? 1 : 0
         }
         guard max(wet, flat) > 0.15 else { return nil }
 
@@ -292,7 +292,7 @@ private func fromSRGB(_ c: RGB) -> RGB {
 
 // 大疆 D-Log M 的还原,照着官方 LUT 的效果拟合出来的:原始数值 → 线性光 → 屏幕
 private let logCurve = Spline([0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1], [0, 0.0049, 0.0544, 0.1386, 0.2346, 0.3503, 0.5677, 0.8537, 1])
-private let screenCurve = Spline([0, 0.036, 0.109, 0.208, 0.33, 0.471, 0.631, 0.808, 1, 1.6], [0, 0.104, 0.262, 0.442, 0.602, 0.716, 0.807, 0.892, 0.96, 1])
+private let screenCurve = Spline([0, 0.005, 0.036, 0.109, 0.208, 0.33, 0.471, 0.631, 0.808, 1, 1.6], [0, 0.038, 0.13, 0.286, 0.467, 0.613, 0.718, 0.8, 0.874, 0.979, 1])
 private let to709 = matrix(RGB(1.176, -0.116, -0.06), RGB(-0.041, 1.065, -0.024), RGB(-0.037, -0.071, 1.108))
 private func linear(_ c: RGB) -> RGB { RGB(logCurve[c.x], logCurve[c.y], logCurve[c.z]) }
 private func display(_ light: RGB) -> RGB {
