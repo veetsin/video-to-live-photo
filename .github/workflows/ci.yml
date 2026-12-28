@@ -3,7 +3,7 @@ name: ci
 on: push
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15-intel  # Apple 芯片的机器经常排不到队;打出来的包两种芯片都能用
     steps:
       - uses: actions/checkout@v7
       - run: ./build.sh
