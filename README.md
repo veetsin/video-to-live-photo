@@ -12,7 +12,7 @@
 curl -fsSL https://raw.githubusercontent.com/veetsin/video-to-live-photo/main/install.sh | bash
 ```
 
-装好会自动打开。以后想升级,再跑一次这行就行。需要 macOS 12 或更新(在 15 和 26 上实测过),Intel 和 Apple 芯片都可以。
+装好会自动打开。以后想升级,再跑一次这行就行(升级后会重新问一次照片权限,照样点**允许**)。需要 macOS 12 或更新(在 15 和 26 上实测过),Intel 和 Apple 芯片都可以。
 
 ## 2. 转换
 
