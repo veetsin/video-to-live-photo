@@ -32,5 +32,5 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with: { name: app }
-      - run: gh release create "$GITHUB_REF_NAME" app.zip --repo "$GITHUB_REPOSITORY" --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" app.zip --repo "$GITHUB_REPOSITORY" --notes '安装方法见 README。别用浏览器直接下载 app.zip,会被 macOS 拦下。'
         env: { GH_TOKEN: '${{ github.token }}' }
