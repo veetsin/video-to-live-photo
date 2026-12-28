@@ -1,0 +1,36 @@
+# 每次推送:打包 → 在 4 种干净的 Mac 上装一遍、真转一个视频。推 v1.0 这样的 tag 时,全部通过才发布。
+name: ci
+on: push
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./build.sh
+      - uses: actions/upload-artifact@v7
+        with: { name: app, path: build/app.zip }
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-15, macos-15-intel, macos-26, macos-26-intel] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: app }
+      - run: ./test.sh
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: 'shots-${{ matrix.os }}', path: shots }
+  release:
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: app }
+      - run: gh release create "$GITHUB_REF_NAME" app.zip --repo "$GITHUB_REPOSITORY" --generate-notes
+        env: { GH_TOKEN: '${{ github.token }}' }

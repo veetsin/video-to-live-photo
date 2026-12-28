@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>io.github.veetsin.video-to-live-photo</string>
+	<key>CFBundleName</key><string>Video to Live Photo</string>
+	<key>CFBundleExecutable</key><string>video-to-live-photo</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>1.0</string>
+	<key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+	<key>LSMinimumSystemVersion</key><string>12.0</string>
+	<key>NSPhotoLibraryAddUsageDescription</key><string>用来保存转换好的实况照片。只添加,不会读取你的照片。</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>public.movie</string></array>
+		</dict>
+	</array>
+</dict>
+</plist>
