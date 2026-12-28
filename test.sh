@@ -5,7 +5,7 @@
 set -euo pipefail
 app="Video to Live Photo"
 library="$HOME/Pictures/Photos Library.photoslibrary"
-mkdir -p shots
+mkdir -p shots "$HOME/Pictures"  # 真实的 Mac 都有「图片」文件夹,CI 的虚拟机没有
 
 # 代替人点一次「允许」
 sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" \
@@ -19,15 +19,15 @@ screencapture -x shots/1-panel.png
 pkill -x video-to-live-photo
 
 # 相当于把视频拖到图标上
+count() { sqlite3 "file:$library/database/Photos.sqlite?mode=ro" 'SELECT count(*) FROM ZASSET WHERE ZKINDSUBTYPE = 2' 2>/dev/null || echo 0; }
+before="$(count)"
 open -a "$app" sample.mp4
-live=0
 for _ in $(seq 60); do
-  live="$(sqlite3 "file:$library/database/Photos.sqlite?mode=ro" 'SELECT count(*) FROM ZASSET WHERE ZKINDSUBTYPE = 2' 2>/dev/null || echo 0)"
-  [ "$live" = 1 ] && break
+  [ "$(count)" -gt "$before" ] && break
   sleep 1
 done
-sleep 3
+sleep 10
 screencapture -x shots/2-done.png
 find "$library/originals" -type f
-echo "图库里的实况照片:$live"
-[ "$live" = 1 ]
+echo "图库里的实况照片:转换前 $before,转换后 $(count)"
+[ "$(count)" -gt "$before" ]

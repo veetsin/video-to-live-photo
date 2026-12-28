@@ -40,46 +40,45 @@ final class App: NSObject, NSApplicationDelegate {
         batches += 1
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             self.queue.async {
-                var failures: [String] = []
-                for video in videos where status == .authorized {
-                    do { try addToPhotos(video) } catch {
-                        failures.append("\(video.lastPathComponent):\(error.localizedDescription)")
-                    }
-                }
+                if status == .authorized { convert(videos) } else { askForAccess() }
                 DispatchQueue.main.async {
-                    if status == .authorized { self.report(videos.count - failures.count, failures) } else { self.askForAccess() }
                     self.batches -= 1
                     if self.batches == 0 { NSApp.terminate(nil) }
                 }
             }
         }
     }
+}
 
-    private func report(_ done: Int, _ failures: [String]) {
-        var text: [String] = []
-        if done > 0 { text.append("已经在「照片」App 里了。\n\n传到 iPhone:开了 iCloud 照片会自动同步;没开就在「照片」里选中它们,点共享 → 隔空投送。") }
-        if !failures.isEmpty { text.append("没成功的:\n" + failures.joined(separator: "\n")) }
-        if ask(done > 0 ? "\(done) 个视频变成了实况照片" : "没有转换成功", text.joined(separator: "\n\n"), done > 0 ? "打开照片" : nil) {
-            NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Photos.app"))
+private func convert(_ videos: [URL]) {
+    var failures: [String] = []
+    for video in videos {
+        do { try addToPhotos(video) } catch {
+            failures.append("\(video.lastPathComponent):\(error.localizedDescription)")
         }
     }
-
-    private func askForAccess() {
-        if ask("需要「照片」的权限", "请在 系统设置 › 隐私与安全性 › 照片 里允许 Video to Live Photo,然后再试一次。", "打开系统设置") {
-            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos")!)
-        }
+    let done = videos.count - failures.count
+    var text: [String] = []
+    if done > 0 { text.append("已经在「照片」App 里了。\n\n传到 iPhone:开了 iCloud 照片会自动同步;没开就在「照片」里选中它们,点共享 → 隔空投送。") }
+    if !failures.isEmpty { text.append("没成功的:\n" + failures.joined(separator: "\n")) }
+    if ask(done > 0 ? "\(done) 个视频变成了实况照片" : "没有转换成功", text.joined(separator: "\n\n"), done > 0 ? "打开照片" : nil) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Photos.app"))
     }
+}
 
-    /// 弹窗;点了 action 按钮返回 true
-    private func ask(_ title: String, _ text: String, _ action: String?) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = text
-        if let action { alert.addButton(withTitle: action) }
-        alert.addButton(withTitle: "好")
-        NSApp.activate(ignoringOtherApps: true)
-        return alert.runModal() == .alertFirstButtonReturn && action != nil
+private func askForAccess() {
+    if ask("需要「照片」的权限", "请在 系统设置 › 隐私与安全性 › 照片 里允许 Video to Live Photo,然后再试一次。", "打开系统设置") {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos")!)
     }
+}
+
+/// 弹窗,点了 action 按钮返回 true。不用 NSAlert:它创建时要连系统图标服务,在部分 macOS 26 机器上会一直卡住。
+private func ask(_ title: String, _ text: String, _ action: String?) -> Bool {
+    var answer: CFOptionFlags = 0
+    CFUserNotificationDisplayAlert(
+        0, kCFUserNotificationPlainAlertLevel, Bundle.main.url(forResource: "AppIcon", withExtension: "icns") as CFURL?, nil, nil,
+        title as CFString, text as CFString, (action ?? "好") as CFString, action == nil ? nil : "好" as CFString, nil, &answer)
+    return action != nil && answer == kCFUserNotificationDefaultResponse
 }
 
 let app = App()
