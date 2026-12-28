@@ -1,19 +1,22 @@
 // 界面:双击选视频,或把视频拖到图标上 → 转换 → 存进「照片」。
 import AppKit
+import AVFoundation
 import Photos
 import UniformTypeIdentifiers
 
-/// 转换一个视频并存进图库。中间文件用完即删,原视频不动。
-private func addToPhotos(_ video: URL) throws {
+/// 转换一个视频并存进图库,返回有没有调色。中间文件用完即删,原视频不动。
+private func addToPhotos(_ video: URL, grade: Bool) throws -> Bool {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
-    let (photo, movie) = try makeLivePhoto(from: video, in: dir)
+    let look = grade ? Look(for: AVURLAsset(url: video)) : nil
+    let (photo, movie) = try makeLivePhoto(from: video, in: dir, look: look)
     try PHPhotoLibrary.shared().performChangesAndWait {
         let request = PHAssetCreationRequest.forAsset()
         request.addResource(with: .photo, fileURL: photo, options: nil)
         request.addResource(with: .pairedVideo, fileURL: movie, options: nil)
     }
+    return look != nil
 }
 
 final class App: NSObject, NSApplicationDelegate {
@@ -31,16 +34,20 @@ final class App: NSObject, NSApplicationDelegate {
         panel.prompt = "转换"
         panel.allowedContentTypes = [.movie]
         panel.allowsMultipleSelection = true
+        let grade = NSButton(checkboxWithTitle: "自动调色(只调水下和灰蒙蒙的 log 画面)", target: nil, action: nil)
+        grade.state = .on
+        panel.accessoryView = grade
+        panel.isAccessoryViewDisclosed = true
         NSApp.activate(ignoringOtherApps: true)
-        if panel.runModal() == .OK { start(panel.urls) }
+        if panel.runModal() == .OK { start(panel.urls, grade: grade.state == .on) }
         if batches == 0 { NSApp.terminate(nil) }
     }
 
-    private func start(_ videos: [URL]) {
+    private func start(_ videos: [URL], grade: Bool = true) {
         batches += 1
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             self.queue.async {
-                if status == .authorized { convert(videos) } else { askForAccess() }
+                if status == .authorized { convert(videos, grade: grade) } else { askForAccess() }
                 DispatchQueue.main.async {
                     self.batches -= 1
                     if self.batches == 0 { NSApp.terminate(nil) }
@@ -50,15 +57,17 @@ final class App: NSObject, NSApplicationDelegate {
     }
 }
 
-private func convert(_ videos: [URL]) {
-    var failures: [String] = []
-    for video in videos {
-        do { try addToPhotos(video) } catch {
+private func convert(_ videos: [URL], grade: Bool) {
+    var failures: [String] = [], graded = 0
+    for (i, video) in videos.enumerated() {
+        DispatchQueue.main.async { NSApp.dockTile.badgeLabel = "\(i + 1)/\(videos.count)" }  // 调色要几秒一个,在程序坞上显示进度
+        do { if try addToPhotos(video, grade: grade) { graded += 1 } } catch {
             failures.append("\(video.lastPathComponent):\(error.localizedDescription)")
         }
     }
     let done = videos.count - failures.count
     var text: [String] = []
+    if graded > 0 { text.append("其中 \(graded) 个自动调了色。原视频没有动;想要原色,双击 App 重选一次,去掉「自动调色」的勾。") }
     if done > 0 { text.append("已经在「照片」App 里了。\n\n传到 iPhone:开了 iCloud 照片会自动同步;没开就在「照片」里选中它们,点共享 → 隔空投送。") }
     if !failures.isEmpty { text.append("没成功的:\n" + failures.joined(separator: "\n")) }
     if ask(done > 0 ? "\(done) 个视频变成了实况照片" : "没有转换成功", text.joined(separator: "\n\n"), done > 0 ? "打开照片" : nil) {
