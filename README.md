@@ -33,6 +33,8 @@ curl -fsSL https://raw.githubusercontent.com/veetsin/video-to-live-photo/main/in
 
 **第一次点了「不允许」?** 到 系统设置 › 隐私与安全性 › 照片,允许 Video to Live Photo,再试一次。
 
+**第一次转换出现两张一样的?** 从没打开过「照片」的 Mac 上,系统新建图库时可能多存一份。两张都删掉,再转一次就好。
+
 **为什么要用终端装?** 这个 App 没有付费的苹果开发者签名,用浏览器下载会被 macOS 拦下,用上面这行装就不会。[安装脚本](install.sh)很短,可以先看再跑。
 
 **怎么卸载?** 把「应用程序」里的 Video to Live Photo 拖进废纸篓。
