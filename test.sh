@@ -18,8 +18,8 @@ sleep 8
 screencapture -x shots/1-panel.png
 pkill -x video-to-live-photo
 
-# 相当于把视频拖到图标上
-count() { sqlite3 "file:$library/database/Photos.sqlite?mode=ro" 'SELECT count(*) FROM ZASSET WHERE ZKINDSUBTYPE = 2' 2>/dev/null || echo 0; }
+# 相当于把视频拖到图标上。全新图库里系统可能把第一张存成两份,所以按 UUID 数
+count() { sqlite3 "file:$library/database/Photos.sqlite?mode=ro" 'SELECT count(DISTINCT ZUUID) FROM ZASSET WHERE ZKINDSUBTYPE = 2' 2>/dev/null || echo 0; }
 before="$(count)"
 open -a "$app" sample.mp4 sample-underwater.mp4
 for _ in $(seq 90); do
@@ -33,9 +33,11 @@ echo "图库里的实况照片:转换前 $before,转换后 $(count)"
 [ "$(count)" -ge $((before + 2)) ]
 
 # 封面缩成 1 个像素看平均颜色:原片的红只有绿的三分之一,调过色就不该再这样
-find "$library/originals" -type f ! -name '*.mov' | while read -r photo; do
+covers="$(find "$library/originals" -type f ! -name '*.mov')"
+[ "$(wc -l <<<"$covers")" -ge 2 ]
+while read -r photo; do
   sips -z 1 1 -s format bmp "$photo" --out pixel.bmp >/dev/null
   read -r blue green red _ <<<"$(tail -c 4 pixel.bmp | od -An -tu1)"
   echo "$(basename "$photo") 平均颜色:红 $red 绿 $green 蓝 $blue"
   [ $((red * 2)) -gt "$green" ]
-done
+done <<<"$covers"
