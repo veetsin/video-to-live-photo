@@ -13,7 +13,7 @@ final class Look {
     private static let calm = CIColorKernel(source: """
         kernel vec4 calm(__sample c, __sample around) {
             float d = dot(c.rgb - around.rgb, vec3(0.2126, 0.7152, 0.0722));
-            return vec4(mix(around.rgb + d, c.rgb, smoothstep(0.008, 0.03, distance(c.rgb, around.rgb))), 1.0);
+            return vec4(mix(around.rgb + d, c.rgb, smoothstep(0.008, 0.016, distance(c.rgb, around.rgb))), 1.0);
         }
         """)
     // 局部对比:亮度和周围拉开一点,主体更立体。暗部不动,幅度封顶,不出光晕
@@ -88,10 +88,13 @@ private struct Frame {
         Look.context.render(CIImage(cgImage: image, options: [.colorSpace: NSNull()]), toBitmap: &raw, rowBytes: width * 16,
                             bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBAf, colorSpace: nil)
         let all = (0..<width * height).map { simd_clamp(RGB(Double(raw[$0 * 4]), Double(raw[$0 * 4 + 1]), Double(raw[$0 * 4 + 2])), RGB(), RGB(repeating: 1)) }
-        // 横屏放进竖屏留下的黑边不算画面,不然白天会被当成夜潜
-        let lit = all.indices.filter { all[$0].max() > 0.01 }, xs = lit.map { $0 % width }, ys = lit.map { $0 / width }
-        if let left = xs.min(), let top = ys.min(), let right = xs.max(), let bottom = ys.max(), right - left + 1 < width || bottom - top + 1 < height,
-           let picture = image.cropping(to: CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)) { self = Frame(picture); return }
+        // 全黑的帧、横屏放进竖屏留下的黑边不算画面,不然白天会被当成夜潜。黑边旁边两三行是缩小时混出来的,也不要
+        let lit = all.indices.filter { all[$0].max() > 0.05 }, xs = lit.map { $0 % width }, ys = lit.map { $0 / width }
+        guard let left = xs.min(), let top = ys.min(), let right = xs.max(), let bottom = ys.max() else { return }
+        if right - left + 1 < width || bottom - top + 1 < height {
+            if let picture = image.cropping(to: CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1).insetBy(dx: 3, dy: 3)) { self = Frame(picture) }
+            return
+        }
         fine = stride(from: 0, to: all.count, by: 17).map { all[$0] }
         coarse = (0..<w * h).map { i in
             var sum = RGB(), n = 0.0
@@ -123,6 +126,7 @@ private struct Grade {
     private var green = 0.0                                    // 水原来有多绿:1 = 绿水,0 = 蓝水
     private var area = 0.0, line = -4.0, level = 0.5           // 开阔水面占多少;隔着水的灰东西,红、蓝往水色变的比例;成品里水面多亮
     private var tint = 0.0                                     // 水色比这还淡的,当它是灰的
+    private var milky = 0.0                                    // 水多白:1 = 白茫茫的,最暗的地方也是亮的
     private var exposure = 1.0, pivot = 0.0, contrast = 1.0    // 曝光;中间调的位置;它以上的反差
 
     init?(_ frames: [Frame], deep: Bool) {
@@ -148,7 +152,8 @@ private struct Grade {
         let darkest = RGB(percentile(light.map(\.x), 1), percentile(light.map(\.y), 1), percentile(light.map(\.z), 1))
         let before = px.map { oklab(stock.show($0)) }, polar = before.map(Polar.init)
         // 成品的黑、中间调、白各该多亮
-        let black = mix(simd_clamp(percentile(fine.map { oklab(stock.show($0)).x }, 1), 0.10, 0.19), 0.06, night)
+        let shade = percentile(fine.map { oklab(stock.show($0)).x }, 1), black = mix(simd_clamp(shade, 0.10, 0.19), 0.06, night)
+        milky = ramp(shade, 0.35, 0.55)
         let middle = mix(interp(y50, [0.05, 0.12, 0.2, 0.26, 0.35, 0.5, 0.7], [0.23, 0.34, 0.42, 0.47, 0.53, 0.61, 0.70]),
                          interp(y50, [0.05, 0.12, 0.2, 0.3], [0.13, 0.20, 0.31, 0.44]), night)
         let white = stock.code(interp(y50, [0.1, 0.3, 0.6], [0.82, 0.88, 0.92]))
@@ -167,22 +172,23 @@ private struct Grade {
             let lit = zip(subject, r).map { $0 * ramp($1 - near, -0.45, -0.10) + 1e-9 }, r0 = percentile(r, 50, lit)
             let b0 = simd_clamp(percentile(b, 50, lit), -1.2, 1.2)  // 比这还黄、还蓝的,是黄鱼、蓝鱼自己的颜色,不是水染的
 
-            // 红还能不能信:该跟着绿一起变亮变暗,不跟就只剩噪点了
-            let g = clean.map { Foundation.log($0.y + e) }, center = mean(g, subject), off = g.map { $0 - center }
-            let follow = mean(zip(off, clean).map { $0 * Foundation.log($1.x + 0.2 * e) }, subject) / (mean(off.map { $0 * $0 }, subject) + 1e-9)
+            // 红还能不能信:相邻两格之间,红该跟着绿一起变亮变暗,不跟就只剩噪点了。不能拿整幅画面比:越远绿越亮、红越少,本来就是反的
+            let greens = clean.map { Foundation.log($0.y + e) }, reds = clean.map { Foundation.log($0.x + 0.2 * e) }
+            let steps = px.indices.dropLast().filter { up[$0] == up[$0 + 1] }.map { (w: subject[$0], g: greens[$0 + 1] - greens[$0], r: reds[$0 + 1] - reds[$0]) }
+            let follow = steps.reduce(0) { $0 + $1.w * $1.g * $1.r } / (steps.reduce(0) { $0 + $1.w * $1.g * $1.g } + 1e-9)
             guess = max(0.85 * ramp(1 - follow, 0.2, 0.8), 0.85 * ramp(-r0, 0.9, 3.4), 0.45 * night)
 
-            blue = -b0 * (b0 < 0 ? 0.9 - 0.25 * night : 0.45)
+            blue = -b0 * (b0 < 0 ? 0.9 - 0.18 * night : 0.45)
             if blue > 0 {  // 最亮的白已经不缺蓝,就少补一点
                 let from = percentile(Y, 93), to = percentile(Y, 99)
                 blue = mix(blue, min(blue, max(0.03 - percentile(b, 60, Y.map { $0 * ramp($0, from, to) + 1e-12 }), 0)), 0.5 + 0.5 * night)
             }
-            let calm = ramp(b0, 0, 0.25) * ramp(-r0, 0.4, 0.9) * (1 - ramp(-r0, 1.5, 2.2)) * (1 - night)  // 清澈的蓝水本来就好看,只调一半
+            let calm = ramp(b0, 0, 0.25) * ramp(-r0, 0.4, 0.9) * (1 - ramp(-r0, 1.4, 1.9)) * (1 - night)  // 清澈的蓝水本来就好看,只调一半
             blue *= 1 - 0.6 * calm
             let left = b0 + blue
             neutral = (r0, max(left, 0))
             red = (simd_clamp(-r0, -0.2, 3) - (left > 0 ? 0.85 : 0.5) * left) * (1 - 0.5 * calm)
-            free = max(1 - ramp(red, 0.25, 0.7), night)
+            free = 1 - ramp(red, 0.25, 0.7)
             red += 0.09 * (1 - free)  // 红缺得多的,这样估出来总是略少,沙子会发绿
 
             // 阳光透下来的亮水面可以变白,不能变米色:有它就少补红
@@ -199,14 +205,14 @@ private struct Grade {
             }
             area = ramp(mean(open, up.map { ramp($0, 0.7, 0.8) }), 0.2, 0.45)
             for i in open.indices { open[i] = open[i] * (0.15 + 0.85 * ramp(up[i], 0.25, 0.6)) + 1e-9 }
-            let own = Polar(mean(before, open)), full = interp(own.h, [170, 200, 232], [0.085, 0.105, 0.120])
+            let own = Polar(mean(before, open)), full = interp(own.h, [170, 200, 232], [0.095, 0.105, 0.120])
             guard log || own.h < 225 else { return nil }  // 普通画面,水已经是蓝的:本来就好看,或者是调好的成品,别动
             alone = ramp(own.h, 215, 235) * (1 - ramp(mean(detail, bright), 0.12, 0.27)) * (1 - ramp(r0 - mean(r, open), 0.1, 0.5)) * (1 - night)
-            let hue = mix(interp(own.h, [160, 180, 195, 210, 225, 240, 255], [225, 230, 234, 235, 237, 241, 245]), 232, night)
+            let hue = mix(interp(own.h, [160, 180, 195, 210, 225, 240, 255], [231, 233, 234, 235, 237, 241, 245]), 232, night)
             let chroma = mix(max(min(simd_clamp(own.c, 0.85 * full, full), 1.4 * own.c), 0.85 * own.c * ramp(own.h, 228, 238)), 0.02, night)
             green = 1 - ramp(own.h, 190, 225)
             (turn, strength) = (twist * area, 1 + (push - 1) * area)
-            (least, tint) = (mix(0.8, 2, area), mix(0.22, 0.14, max(area, night)))
+            (least, tint) = (mix(0.25, 2, area), mix(0.22, 0.14, max(area, night)))
             line = max(min(mean(r, open) + red, -0.25) / max(mean(b, open) + blue, 0.05), -4)
             sea = simd_clamp(mean(light.map { balance($0).x }, open), -2, -0.25)
 
@@ -214,16 +220,16 @@ private struct Grade {
             let target = stock.code(middle - 0.015 * ramp(own.h, 205, 225) * (1 - night))  // 蓝水深一点才好看
             exposure = simd_clamp(min(stock.curve.light(target) / median, 1.6 * stock.curve.light(white) / high), 0.2, 8)
             pivot = stock.curve.code(median * exposure)
-            contrast = simd_clamp((white - pivot) / max(stock.curve.code(high * exposure) - pivot, 0.02), 0.7, mix(1.2, 1.06, night))
+            contrast = simd_clamp((white - pivot) / max(stock.curve.code(high * exposure) - pivot, 0.02), 0.7, mix(mix(1.2, 1.4, milky), 1.06, night))
 
             let now = Polar(mean(light.map { oklab(stock.show(expose($0))) }, open)), dark = percentile(spots.map { oklab(stock.show(expose($0))).x }, 1)
             level = max(now.l, 0.45)
             twist = simd_clamp(twist + 0.01 * remainder(hue - now.h, 360), -0.35, 0.35)
-            push = simd_clamp(push * simd_clamp(chroma / max(now.c, 0.01), 0.5, 2).squareRoot(), 0.3, 2.2)
+            push = simd_clamp(push * simd_clamp(chroma / max(now.c, 0.01), 0.5, 2).squareRoot(), 0.3, 1.6)
             fog = simd_clamp(fog + 1.2 * (dark - black), 0.2, 0.9)
         }
         flat = max(flat, 0.6 * wet)
-        wet *= 1 - alone  // 清澈蓝水里几乎没有主体(剪影、逆光):没有东西可以校准,只套大疆 LUT;套六成,套满了蓝得刺眼
+        wet *= 1 - alone  // 清澈蓝水里几乎没有主体(剪影、逆光):没有东西可以校准,只套大疆 LUT;本来就艳的只套六成,套满了蓝得刺眼
     }
 
     func cube(_ n: Int) -> Data {
@@ -243,23 +249,24 @@ private struct Grade {
         let c = simd_max(light - veil, RGB()) + noise
         let r = Foundation.log(c.x / c.y)
         var x = r + red, y = Foundation.log(c.z / c.y) + blue
-        // 比主体还不缺红、又偏蓝的,是粉色紫色的东西。红补过头会变成假的紫红,收一收;红本来就是真的(不用怎么补),少收
-        let pink = ramp(r - neutral.r, 0, 0.3) * ramp(y - neutral.b, 0, 0.1) * (1 - 0.5 * free)
+        // 比主体还不缺红、又偏蓝的,是粉色紫色的东西。红补过头会变成假的紫红,收一收;红本来就是真的(不用怎么补),少收。夜里红补得多的,那是灯前的水,不收
+        let pink = ramp(r - neutral.r, 0, 0.3) * ramp(y - neutral.b, 0, 0.1) * (1 - 0.5 * free) * (1 - night * (1 - free))
         y += (neutral.b - y) * pink
         if x > 0 { x *= 1 - 0.7 * pink }
         // 这种蓝绿比例的东西通常有多红:偏黄的带点红;偏蓝的,要么本来就蓝,要么是隔着水的灰东西,越远越像水,颜色才有远近
-        let z = y > 0 ? y * y * y / (y * y + tint * tint) : y, usual = z < 0 ? -0.32 * z : mix(-0.3 * z - 4.5 * z * z, z * line, area)
-        x = mix(max(x, usual - least), simd_clamp(usual, -3, 0.5), guess)
+        let z = y > 0 ? y * y * y / (y * y + tint * tint) : y, usual = z < 0 ? min(-0.32 * z, 0.3) : mix(-0.3 * z - 4.5 * z * z, z * line, area)
+        x = max(x, usual - mix(0.25, least, ramp(y, -0.4, -0.1)))
+        x = mix(x, max(usual, -3), usual > x ? guess * mix(1, ramp(guess, 0.25, 0.65), area) : guess)  // 看得见水、红又还在的时候,偏青的多半是远,不是缺红:少补一点,远处才有水色
         let most = 0.03 + 0.2 * ramp(-y, 0, 0.3) - max(y, 0)  // 这样的水里不可能有更红的东西了
         x -= 0.7 * (1 - free) * 0.06 * log1p(exp((x - most) / 0.06))
-        let color = x * x + y * y, keep = color / (color + tint * tint)  // 只带一点点颜色的,当它是灰的:沙、手、白肚皮
+        let hint = tint * (1 - 0.5 * area * ramp(-y, 0, 0.1)), color = x * x + y * y, keep = color / (color + hint * hint)  // 只带一点点颜色的,当它是灰的:沙、手、白肚皮。远处珊瑚的一点黄留着,全收掉会显得发粉
         return (x * keep, y * keep, c.y)
     }
 
     /// 再调水色:越接近这段视频里海水自己的颜色,越按海水来调
     private func clear(_ light: RGB) -> RGB {
-        let (x, y, green) = balance(light), water = simd_clamp(x / sea, 0, 1)
-        return RGB(exp(max(x * (1 + (strength - 1) * water), -3.5)), 1, exp(min(y + turn * water, 2.2))) * green
+        let (x, y, green) = balance(light), water = simd_clamp(x / sea, 0, 1), near = strength < 1 ? min(2.5 * water, 1) : water  // 收淡的时候,隔着水的主体一起收,才不会和海水糊成一片
+        return RGB(exp(max(x * (1 + (strength - 1) * near), -3.5)), 1, exp(min(y + turn * water, 2.2))) * green
     }
 
     /// 曝光和反差。太亮的先保住颜色慢慢收,再过渡到白
@@ -267,21 +274,23 @@ private struct Grade {
         let c = clear(light) * exposure, m = max(c.max(), 1e-6), (from, to) = stock.shoulder
         let t = m > from ? from + (to - from) * tanh((m - from) / (to - from)) : m
         let d = stock.curve.code(c * (t / m) + (RGB(repeating: t) - c * (t / m)) * ramp(m, from, 2.4 * to)) - pivot
-        return pivot + d * RGB(mix(1, contrast, ramp(d.x, -0.12, 0.12)), mix(1, contrast, ramp(d.y, -0.12, 0.12)), mix(1, contrast, ramp(d.z, -0.12, 0.12)))
+        // 暗部放松一点,洞里和背光的脸才有细节;白茫茫的水,中间调往下也拉开
+        func gain(_ d: Double) -> Double { mix(0.9, contrast, ramp(d, mix(-0.12, -0.3, milky), mix(0.12, 0, milky))) }
+        return pivot + d * RGB(gain(d.x), gain(d.y), gain(d.z))
     }
 
-    /// LUT 之后只收不加:暗部褪到黑白;补出来的橙黄收淡;夜潜里灯光的金黄、海水的青绿也收一收,灯照出来的红留着
+    /// LUT 之后只收不加:暗部褪到黑白;补出来的橙黄收淡;夜潜里灯光的金黄、海水的青绿也收一收,光束的蓝和灯照出来的红留着
     private func finish(_ c: RGB) -> RGB {
         var p = Polar(oklab(c))
-        // 海水越亮越淡,一直很艳就像染的。绿水里的蓝是补出来的,收得更多,过头的蓝往回转一点,免得发紫;本来就蓝的水基本不动
-        p.h -= 0.6 * green * max(p.h - 218, 0) * (1 - ramp(p.h, 275, 300))
-        let steps = [0.5, 0.65, 0.75, 0.85, 1], most = mix(interp(p.l, steps, [0.16, 0.15, 0.125, 0.10, 0.05]), interp(p.l, steps, [0.14, 0.125, 0.092, 0.068, 0.035]), green)
+        // 海水越亮越淡,一直很艳就像染的。绿水里的蓝是补出来的,收得更多;过头的蓝往回转一点,免得发紫
+        p.h -= 0.6 * max(p.h - mix(240, 232, green), 0) * (1 - ramp(p.h, 265, 295))
+        let steps = [0.5, 0.65, 0.75, 0.85, 1], most = mix(interp(p.l, steps, [0.16, 0.15, 0.125, 0.10, 0.05]), interp(p.l, steps, [0.157, 0.14, 0.103, 0.076, 0.039]), green)
         if p.c > 0.7 * most { p.c = mix(p.c, most * (0.7 + 0.3 * tanh((p.c / most - 0.7) / 0.3)), ramp(p.h, 170, 195) * (1 - ramp(p.h, 240, 262))) }
         // 背光的、远处的暗东西,不能比水还蓝
-        p.c *= 1 - 0.8 * area * ramp(p.h, 185, 205) * (1 - ramp(p.h, 280, 310)) * (1 - ramp(p.l, 0.12, mix(0.8, 1.15, green) * level))
+        p.c *= 1 - 0.8 * area * ramp(p.h, 185, 205) * (1 - ramp(p.h, 280, 310)) * (1 - ramp(p.l, 0.12, mix(0.8, 1, green) * level))
         p.c *= 0.15 + 0.85 * ramp(p.l, 0.06, 0.42)
         p.c *= 1 - 0.2 * (1 - free) * (1 - ramp(p.h, 115, 150))
-        p.c *= 1 - 0.6 * night * ramp(p.h, 60, 120) * (1 - ramp(p.h, 320, 350))
+        p.c *= 1 - night * mix(0.6, 0.2, ramp(p.h, 205, 230)) * ramp(p.h, 60, 120) * (1 - ramp(p.h, 320, 350))
         return p.sRGB
     }
 }

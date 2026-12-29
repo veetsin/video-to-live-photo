@@ -34,7 +34,7 @@ final class App: NSObject, NSApplicationDelegate {
         panel.prompt = "转换"
         panel.allowedContentTypes = [.movie]
         panel.allowsMultipleSelection = true
-        let grade = NSButton(checkboxWithTitle: "自动调色(水下和大疆 D-Log M;普通 10-bit 视频请去掉勾)", target: nil, action: nil)
+        let grade = NSButton(checkboxWithTitle: "自动调色(水下和大疆 D-Log M;普通 10-bit、别的牌子的 Log 请去掉勾)", target: nil, action: nil)
         grade.state = .on
         panel.accessoryView = grade
         panel.isAccessoryViewDisclosed = true
