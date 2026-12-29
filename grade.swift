@@ -122,7 +122,8 @@ private struct Grade {
     private var red = 0.0, blue = 0.0                          // 红、蓝补多少(对数)
     private var guess = 0.0, least = 0.0, free = 0.0           // 红快没了,多大程度靠推断;红最少少到哪;红是真的(没怎么补),不用封顶
     private var neutral = (r: 0.0, b: 0.0)                     // 主体的白平衡:补之前的 ln(红/绿),补之后的 ln(蓝/绿)
-    private var turn = 0.0, strength = 1.0, sea = -1.0         // 开阔水面的色相转多少、浓多少;它自己的 ln(红/绿)
+    private var turn = 0.0, strength = 1.0                     // 开阔水面的色相转多少、浓多少
+    private var sea = (x: -1.0, y: 0.05, light: 1.0)           // 它自己的 ln(红/绿)、ln(蓝/绿)和亮度
     private var green = 0.0                                    // 水原来有多绿:1 = 绿水,0 = 蓝水
     private var area = 0.0, line = -4.0, level = 0.5           // 开阔水面占多少;隔着水的灰东西,红、蓝往水色变的比例;成品里水面多亮
     private var tint = 0.0                                     // 水色比这还淡的,当它是灰的
@@ -152,7 +153,7 @@ private struct Grade {
         let darkest = RGB(percentile(light.map(\.x), 1), percentile(light.map(\.y), 1), percentile(light.map(\.z), 1))
         let before = px.map { oklab(stock.show($0)) }, polar = before.map(Polar.init)
         // 成品的黑、中间调、白各该多亮
-        let shade = percentile(fine.map { oklab(stock.show($0)).x }, 1), black = mix(simd_clamp(shade, 0.10, 0.19), 0.06, night)
+        let shade = percentile(fine.map { oklab(stock.show($0)).x }, 1), black = mix(simd_clamp(shade, 0.10, 0.19), 0.08, night)
         milky = ramp(shade, 0.35, 0.55)
         let middle = mix(interp(y50, [0.05, 0.12, 0.2, 0.26, 0.35, 0.5, 0.7], [0.23, 0.34, 0.42, 0.47, 0.53, 0.61, 0.70]),
                          interp(y50, [0.05, 0.12, 0.2, 0.3], [0.13, 0.20, 0.31, 0.44]), night)
@@ -178,7 +179,7 @@ private struct Grade {
             let follow = steps.reduce(0) { $0 + $1.w * $1.g * $1.r } / (steps.reduce(0) { $0 + $1.w * $1.g * $1.g } + 1e-9)
             guess = max(0.85 * ramp(1 - follow, 0.2, 0.8), 0.85 * ramp(-r0, 0.9, 3.4), 0.45 * night)
 
-            blue = -b0 * (b0 < 0 ? 0.9 - 0.18 * night : 0.45)
+            blue = -b0 * (b0 < 0 ? 0.9 - 0.18 * night * (1 - ramp(-r0, 0.4, 0.8)) : 0.45)
             if blue > 0 {  // 最亮的白已经不缺蓝,就少补一点
                 let from = percentile(Y, 93), to = percentile(Y, 99)
                 blue = mix(blue, min(blue, max(0.03 - percentile(b, 60, Y.map { $0 * ramp($0, from, to) + 1e-12 }), 0)), 0.5 + 0.5 * night)
@@ -214,7 +215,9 @@ private struct Grade {
             (turn, strength) = (twist * area, 1 + (push - 1) * area)
             (least, tint) = (mix(0.25, 2, area), mix(0.22, 0.14, max(area, night)))
             line = max(min(mean(r, open) + red, -0.25) / max(mean(b, open) + blue, 0.05), -4)
-            sea = simd_clamp(mean(light.map { balance($0).x }, open), -2, -0.25)
+            sea.light = mean(clean.map(\.y), open)
+            let water = light.map(balance)
+            (sea.x, sea.y) = (simd_clamp(mean(water.map(\.x), open), -2, -0.25), mean(water.map(\.y), open))
 
             let median = max(percentile(light.map { luma(clear($0)) }, 50), 1e-6), high = percentile(spots.map { luma(clear($0)) }, 99.5)
             let target = stock.code(middle - 0.015 * ramp(own.h, 205, 225) * (1 - night))  // 蓝水深一点才好看
@@ -256,7 +259,12 @@ private struct Grade {
         // 这种蓝绿比例的东西通常有多红:偏黄的带点红;偏蓝的,要么本来就蓝,要么是隔着水的灰东西,越远越像水,颜色才有远近
         let z = y > 0 ? y * y * y / (y * y + tint * tint) : y, usual = z < 0 ? min(-0.32 * z, 0.3) : mix(-0.3 * z - 4.5 * z * z, z * line, area)
         x = max(x, usual - mix(0.25, least, ramp(y, -0.4, -0.1)))
-        x = mix(x, max(usual, -3), usual > x ? guess * mix(1, ramp(guess, 0.25, 0.65), area) : guess)  // 看得见水、红又还在的时候,偏青的多半是远,不是缺红:少补一点,远处才有水色
+        var lean = guess
+        if usual > x {  // 看得见水、红又还在的时候,偏青的多半是远,不是缺红:少补一点,远处才有水色。比水暗的黄绿东西除外,那是珊瑚
+            let coral = ramp(y, -0.5, -0.25) * (1 - ramp(y, -0.05, 0.08)) * (1 - ramp(c.y / sea.light, 0.6, 1.05))
+            lean = max(guess * mix(1, ramp(guess, 0.25, 0.65), area), 0.7 * area * coral)
+        }
+        x = mix(x, max(usual, -3), lean)
         let most = 0.03 + 0.2 * ramp(-y, 0, 0.3) - max(y, 0)  // 这样的水里不可能有更红的东西了
         x -= 0.7 * (1 - free) * 0.06 * log1p(exp((x - most) / 0.06))
         let hint = tint * (1 - 0.5 * area * ramp(-y, 0, 0.1)), color = x * x + y * y, keep = color / (color + hint * hint)  // 只带一点点颜色的,当它是灰的:沙、手、白肚皮。远处珊瑚的一点黄留着,全收掉会显得发粉
@@ -265,8 +273,24 @@ private struct Grade {
 
     /// 再调水色:越接近这段视频里海水自己的颜色,越按海水来调
     private func clear(_ light: RGB) -> RGB {
-        let (x, y, green) = balance(light), water = simd_clamp(x / sea, 0, 1), near = strength < 1 ? min(2.5 * water, 1) : water  // 收淡的时候,隔着水的主体一起收,才不会和海水糊成一片
-        return RGB(exp(max(x * (1 + (strength - 1) * near), -3.5)), 1, exp(min(y + turn * water, 2.2))) * green
+        var (x, y, bright) = balance(light)
+        let water = simd_clamp(x / sea.x, 0, 1), near = strength < 1 ? min(2.5 * water, 1) : water  // 收淡的时候,隔着水的主体一起收,才不会和海水糊成一片
+        x *= 1 + (strength - 1) * near
+        y += turn * water
+        // 灰东西隔着水看,颜色总在「灰」到「水色」的一条线上。不在线上的:亮的是白肚皮、沙子,拉回灰;暗的是远处,拉向水色
+        let end = (x: min(sea.x * strength, -0.25), y: max(sea.y + turn, 0.05)), bend = expm1(end.y) / -expm1(end.x)
+        let on = (x: Foundation.log(max(1 - expm1(max(y, 0)) / bend, exp(end.x))), y: log1p(-expm1(min(x, 0)) * bend))
+        let far = max(1 - ramp(bright / sea.light, 0.6, 1.05), ramp(water, 0.5, 0.9)), cool = far * ramp(y, -0.05, 0.08)
+        let pull = 0.8 * area * (1 - ramp(y, 1.1 * end.y, 1.6 * end.y + 0.1)) * (1 - ramp(x, 0, 0.15))  // 比水还蓝的、偏红的,是它自己的颜色
+        let hidden = pull * cool * green * min(pow(simd_clamp(x / end.x, 0.001, 1), -0.4) - 1, 0.8)      // 绿水盖住的远处的蓝,还回来一点
+        if y < on.y {  // 偏绿
+            x += pull * max(on.x - x, 0) * (1 - far) * ramp(y, -0.2, -0.05)
+            y += pull * (on.y - y) * cool
+        } else {       // 偏紫
+            x += pull * min(on.x - x, 0) * far
+            y += pull * (on.y - y) * (1 - far)
+        }
+        return RGB(exp(max(x * (1 + hidden), -3.5)), 1, exp(min(y * (1 + hidden), 2.2))) * bright
     }
 
     /// 曝光和反差。太亮的先保住颜色慢慢收,再过渡到白
@@ -283,14 +307,14 @@ private struct Grade {
     private func finish(_ c: RGB) -> RGB {
         var p = Polar(oklab(c))
         // 海水越亮越淡,一直很艳就像染的。绿水里的蓝是补出来的,收得更多;过头的蓝往回转一点,免得发紫
-        p.h -= 0.6 * max(p.h - mix(240, 232, green), 0) * (1 - ramp(p.h, 265, 295))
+        p.h -= 0.8 * max(p.h - mix(240, 232, green), 0) * (1 - ramp(p.h, 265, 295))
         let steps = [0.5, 0.65, 0.75, 0.85, 1], most = mix(interp(p.l, steps, [0.16, 0.15, 0.125, 0.10, 0.05]), interp(p.l, steps, [0.157, 0.14, 0.103, 0.076, 0.039]), green)
         if p.c > 0.7 * most { p.c = mix(p.c, most * (0.7 + 0.3 * tanh((p.c / most - 0.7) / 0.3)), ramp(p.h, 170, 195) * (1 - ramp(p.h, 240, 262))) }
         // 背光的、远处的暗东西,不能比水还蓝
         p.c *= 1 - 0.8 * area * ramp(p.h, 185, 205) * (1 - ramp(p.h, 280, 310)) * (1 - ramp(p.l, 0.12, mix(0.8, 1, green) * level))
         p.c *= 0.15 + 0.85 * ramp(p.l, 0.06, 0.42)
         p.c *= 1 - 0.2 * (1 - free) * (1 - ramp(p.h, 115, 150))
-        p.c *= 1 - night * mix(0.6, 0.2, ramp(p.h, 205, 230)) * ramp(p.h, 60, 120) * (1 - ramp(p.h, 320, 350))
+        p.c *= 1 - night * mix(0.6, 0.3, ramp(p.h, 205, 230)) * ramp(p.h, 60, 120) * (1 - ramp(p.h, 320, 350))
         return p.sRGB
     }
 }
