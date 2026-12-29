@@ -118,7 +118,7 @@ private func writeMovie(_ asset: AVAsset, look: Look?, stillAt: CMTime, id: Stri
     guard writer.status == .completed else { throw reader.error ?? writer.error ?? Failure("视频写入失败") }
 }
 
-/// 调过色的画面要重新编码:10-bit HEVC,码率不低于原片;编不了 HEVC 的老 Mac 用 H.264
+/// 调过色的画面要重新编码:10-bit HEVC,目标码率不低于原片;编不了 HEVC 的老 Mac 用 H.264
 private func encoding(_ track: AVAssetTrack, for writer: AVAssetWriter) -> [String: Any] {
     let size = track.naturalSize, fps = track.nominalFrameRate > 0 ? track.nominalFrameRate : 30
     let bitRate = max(track.estimatedDataRate, 0.15 * Float(size.width * size.height) * fps)

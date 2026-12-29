@@ -34,7 +34,7 @@ final class App: NSObject, NSApplicationDelegate {
         panel.prompt = "转换"
         panel.allowedContentTypes = [.movie]
         panel.allowsMultipleSelection = true
-        let grade = NSButton(checkboxWithTitle: "自动调色(只调水下和灰蒙蒙的 log 画面)", target: nil, action: nil)
+        let grade = NSButton(checkboxWithTitle: "自动调色(水下和大疆 D-Log M;普通 10-bit 视频请去掉勾)", target: nil, action: nil)
         grade.state = .on
         panel.accessoryView = grade
         panel.isAccessoryViewDisclosed = true
@@ -61,7 +61,7 @@ private func convert(_ videos: [URL], grade: Bool) {
     var failures: [String] = [], graded = 0
     for (i, video) in videos.enumerated() {
         DispatchQueue.main.async { NSApp.dockTile.badgeLabel = "\(i + 1)/\(videos.count)" }  // 调色要几秒一个,在程序坞上显示进度
-        do { if try addToPhotos(video, grade: grade) { graded += 1 } } catch {
+        do { if try autoreleasepool(invoking: { try addToPhotos(video, grade: grade) }) { graded += 1 } } catch {  // 不然几十个 4K 会攒下好几 GB 内存
             failures.append("\(video.lastPathComponent):\(error.localizedDescription)")
         }
     }
