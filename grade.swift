@@ -143,8 +143,10 @@ private struct Grade {
         let lit = percentile(warmth, 80, y.map { $0 * $0 * $0 + 1e-12 })
         // 夜潜:画面暗,看得清的地方又偏绿。没照到灯的水只有噪点,颜色不算数;偏蓝的是傍晚;亮处太缺红的是白天从洞里往外拍
         let seen = mean(px, y.map { ramp($0, 0.045, 0.075) + 1e-9 }) + RGB(repeating: 1e-6)
-        night = (1 - ramp(y50, 0.19, 0.29)) * (1 - ramp(percentile(y, 10), 0.09, 0.16)) * (log ? ramp(lit, 0.42, 0.58) : 1)
-        night *= ramp(Foundation.log(seen.y / seen.x), -0.02, 0.03) * (1 - ramp(Foundation.log(seen.z / seen.y), 0, 0.1))
+        // 灯照亮的珊瑚占满画面时没那么暗,所以绿得明确、又不像白天水下的,亮一点也算
+        let lean = Foundation.log(seen.y / seen.x), sure = log ? ramp(lean, 0.05, 0.10) * ramp(lit, 0.72, 0.82) : 0
+        night = (1 - ramp(y50 - 0.10 * sure, 0.19, 0.29)) * (1 - ramp(percentile(y, 10) - 0.07 * sure, 0.09, 0.16)) * (log ? ramp(lit, 0.42, 0.58) : 1)
+        night *= ramp(lean, -0.02, 0.03) * (1 - ramp(Foundation.log(seen.z / seen.y), 0, 0.1))
         if log {
             wet = max(1 - ramp(lit, 0.72, 0.82), ramp(cool, 0.90, 0.95) * (1 - ramp(lit, 0.80, 0.83)), night)
             flat = 1 - ramp(saturation(px), 0.65, 0.90)
