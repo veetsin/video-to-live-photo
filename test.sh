@@ -43,7 +43,7 @@ while read -r photo; do
 done <<<"$covers"
 
 # 水下那张的右下角有块白板,原片里三层颜色错开了,下边是蓝的。对齐了就该是白的:没对齐时红只有蓝的三成,
-# 对齐了是七成五到九成(macOS 15 和 26 读出来的颜色差一个像素,这么小的样片上看得出来)
+# 对齐了是七成五到九成(不同的机器读出来的颜色会差一个像素,这么小的样片上看得出来)
 board=0
 while read -r photo; do
   sips -g pixelHeight "$photo" | grep -q 'pixelHeight: 1280' || continue
