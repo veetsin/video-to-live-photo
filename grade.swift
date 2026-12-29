@@ -121,7 +121,7 @@ private struct Grade {
     private var flat = 0.0, night = 0.0                        // 画面多灰;是不是夜潜
     private var veil = RGB(), noise = 0.0                      // 雾的颜色;比这还暗的地方颜色不可信
     private var red = 0.0, blue = 0.0                          // 红、蓝补多少(对数)
-    private var guess = 0.0, least = 0.0, free = 0.0           // 红快没了,多大程度靠推断;红最少少到哪;红是真的(没怎么补),不用封顶
+    private var guess = 0.0, least = 0.0, free = 0.0           // 红快没了,多大程度靠推断;红最少少到哪;红是真的(没怎么补),封顶放宽
     private var neutral = (r: 0.0, b: 0.0)                     // 主体的白平衡:补之前的 ln(红/绿),补之后的 ln(蓝/绿)
     private var turn = 0.0, strength = 1.0                     // 开阔水面的色相转多少、浓多少
     private var sea = (x: -1.0, y: 0.05, light: 1.0)           // 它自己的 ln(红/绿)、ln(蓝/绿)和亮度
@@ -272,9 +272,9 @@ private struct Grade {
             lean = max(guess * mix(1, ramp(guess, 0.25, 0.65), area), 0.7 * area * (1 - milky) * coral)
         }
         x = mix(x, max(usual, -3), lean)
-        let most = 0.03 + 0.2 * ramp(-y, 0, 0.3) - max(y, 0)  // 这样的水里不可能有更红的东西了
-        let real = ramp(r - neutral.r, 0.8, 1.5) * ramp(light.x, 0.015, 0.04)  // 除非相机真的拍到了:比主体红得多,又不是暗处的噪点。橙色面镜、红气管
-        x -= 0.7 * (1 - free) * (1 - 0.6 * real) * 0.06 * log1p(exp((x - most) / 0.06))
+        let most = 0.03 + 0.45 * free + 0.2 * ramp(-y, 0, 0.3) - max(y, 0)  // 这样的水里不可能有更红的东西了。红本来就在的,放宽,但也不许红得发假
+        let real = ramp(r - neutral.r, 1.6, 2.4) * ramp(light.x, 0.015, 0.04)  // 除非相机真的拍到了:比主体红得多,又不是暗处的噪点。橙色面镜、红气管。只是离得近、少隔点水的(海龟的鳍)没这么红
+        x -= 0.7 * (1 - 0.3 * free) * (1 - 0.6 * real) * 0.06 * log1p(exp((x - most) / 0.06))
         let hint = tint * (1 - 0.5 * area * ramp(-y, 0, 0.1)), color = x * x + y * y, keep = color / (color + hint * hint)  // 只带一点点颜色的,当它是灰的:沙、手、白肚皮。远处珊瑚的一点黄留着,全收掉会显得发粉
         return (x * keep, y * keep, c.y)
     }
@@ -282,7 +282,10 @@ private struct Grade {
     /// 再调水色:越接近这段视频里海水自己的颜色,越按海水来调
     private func clear(_ light: RGB) -> RGB {
         var (x, y, bright) = balance(light)
-        let water = simd_clamp(x / sea.x, 0, 1), near = strength < 1 ? min(2.5 * water, 1) : water  // 收淡的时候,隔着水的主体一起收,才不会和海水糊成一片
+        let fringe = milky * ramp(y - sea.y, 0.1, 0.3)  // 白茫茫的水里比水还蓝的,多半是镜头给白边镶的蓝边:不当水来加蓝,再收一半。没全收,是给蓝色的鱼留的
+        x *= 1 - 0.5 * fringe
+        y -= 0.5 * fringe * (y - sea.y)
+        let water = simd_clamp(x / sea.x, 0, 1) * (1 - fringe), near = strength < 1 ? min(2.5 * water, 1) : water  // 收淡的时候,隔着水的主体一起收,才不会和海水糊成一片
         x *= 1 + (strength - 1) * near
         y += turn * water
         // 灰东西隔着水看,颜色总在「灰」到「水色」的一条线上。不在线上的:亮的是白肚皮、沙子,拉回灰;暗的是远处,拉向水色
