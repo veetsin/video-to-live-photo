@@ -88,10 +88,11 @@ private struct Frame {
         Look.context.render(CIImage(cgImage: image, options: [.colorSpace: NSNull()]), toBitmap: &raw, rowBytes: width * 16,
                             bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBAf, colorSpace: nil)
         let all = (0..<width * height).map { simd_clamp(RGB(Double(raw[$0 * 4]), Double(raw[$0 * 4 + 1]), Double(raw[$0 * 4 + 2])), RGB(), RGB(repeating: 1)) }
-        // 全黑的帧、横屏放进竖屏留下的黑边不算画面,不然白天会被当成夜潜。黑边旁边两三行是缩小时混出来的,也不要
+        // 全黑的帧、横屏放进竖屏留下的黑边不算画面,不然白天会被当成夜潜。黑边旁边两三行是缩小时混出来的,也不要。
+        // 黑边是全黑的;夜里没照到灯的水再暗也不到全黑,不能裁
         let lit = all.indices.filter { all[$0].max() > 0.05 }, xs = lit.map { $0 % width }, ys = lit.map { $0 / width }
         guard let left = xs.min(), let top = ys.min(), let right = xs.max(), let bottom = ys.max() else { return }
-        if right - left + 1 < width || bottom - top + 1 < height {
+        if right - left + 1 < width || bottom - top + 1 < height, all.contains(where: { $0.max() < 0.01 }) {
             if let picture = image.cropping(to: CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1).insetBy(dx: 3, dy: 3)) { self = Frame(picture) }
             return
         }
@@ -132,15 +133,19 @@ private struct Grade {
 
     init?(_ frames: [Frame], deep: Bool) {
         let px = frames.flatMap(\.coarse), detail = frames.flatMap(\.texture), up = frames.flatMap(\.height), fine = frames.flatMap(\.fine)
+        guard !px.isEmpty else { return nil }  // 整段全黑
         let y = px.map(luma), y50 = percentile(y, 50)
         // ponytail: 剪过的大疆视频里没有 log 标记,只能看画面:D-Log M 没有死黑。猜错了有「自动调色」的勾可以去掉
         let log = deep && mean(fine.filter { $0.max() > 0.15 }.map { $0.min() < 0.02 ? 1 : 0 }) < 0.015
         stock = log ? .log : .plain
         // 水下的特征:连亮的地方都缺红。天空和海面虽然也蓝,但云、浪花、船是白的
         let warmth = px.map { $0.x / max($0.y, $0.z, 0.02) }, cool = mean(px.map { $0.x < min($0.y, $0.z) ? 1 : 0 })
-        night = (1 - ramp(y50, 0.19, 0.29)) * (1 - ramp(percentile(y, 10), 0.09, 0.16)) * ramp(cool, 0.1, 0.3)
+        let lit = percentile(warmth, 80, y.map { $0 * $0 * $0 + 1e-12 })
+        // 夜潜:画面暗,看得清的地方又偏绿。没照到灯的水只有噪点,颜色不算数;偏蓝的是傍晚;亮处太缺红的是白天从洞里往外拍
+        let seen = mean(px, y.map { ramp($0, 0.045, 0.075) + 1e-9 }) + RGB(repeating: 1e-6)
+        night = (1 - ramp(y50, 0.19, 0.29)) * (1 - ramp(percentile(y, 10), 0.09, 0.16)) * (log ? ramp(lit, 0.42, 0.58) : 1)
+        night *= ramp(Foundation.log(seen.y / seen.x), -0.02, 0.03) * (1 - ramp(Foundation.log(seen.z / seen.y), 0, 0.1))
         if log {
-            let lit = percentile(warmth, 80, y.map { $0 * $0 * $0 + 1e-12 })
             wet = max(1 - ramp(lit, 0.72, 0.82), ramp(cool, 0.90, 0.95) * (1 - ramp(lit, 0.80, 0.83)), night)
             flat = 1 - ramp(saturation(px), 0.65, 0.90)
         } else {  // 普通画面和成品,只碰明显偏青偏绿的
@@ -262,11 +267,12 @@ private struct Grade {
         var lean = guess
         if usual > x {  // 看得见水、红又还在的时候,偏青的多半是远,不是缺红:少补一点,远处才有水色。比水暗的黄绿东西除外,那是珊瑚
             let coral = ramp(y, -0.5, -0.25) * (1 - ramp(y, -0.05, 0.08)) * (1 - ramp(c.y / sea.light, 0.6, 1.05))
-            lean = max(guess * mix(1, ramp(guess, 0.25, 0.65), area), 0.7 * area * coral)
+            lean = max(guess * mix(1, ramp(guess, 0.25, 0.65), area), 0.7 * area * (1 - milky) * coral)
         }
         x = mix(x, max(usual, -3), lean)
         let most = 0.03 + 0.2 * ramp(-y, 0, 0.3) - max(y, 0)  // 这样的水里不可能有更红的东西了
-        x -= 0.7 * (1 - free) * 0.06 * log1p(exp((x - most) / 0.06))
+        let real = ramp(r - neutral.r, 0.8, 1.5) * ramp(light.x, 0.015, 0.04)  // 除非相机真的拍到了:比主体红得多,又不是暗处的噪点。橙色面镜、红气管
+        x -= 0.7 * (1 - free) * (1 - 0.6 * real) * 0.06 * log1p(exp((x - most) / 0.06))
         let hint = tint * (1 - 0.5 * area * ramp(-y, 0, 0.1)), color = x * x + y * y, keep = color / (color + hint * hint)  // 只带一点点颜色的,当它是灰的:沙、手、白肚皮。远处珊瑚的一点黄留着,全收掉会显得发粉
         return (x * keep, y * keep, c.y)
     }
@@ -281,7 +287,7 @@ private struct Grade {
         let end = (x: min(sea.x * strength, -0.25), y: max(sea.y + turn, 0.05)), bend = expm1(end.y) / -expm1(end.x)
         let on = (x: Foundation.log(max(1 - expm1(max(y, 0)) / bend, exp(end.x))), y: log1p(-expm1(min(x, 0)) * bend))
         let far = max(1 - ramp(bright / sea.light, 0.6, 1.05), ramp(water, 0.5, 0.9)), cool = far * ramp(y, -0.05, 0.08)
-        let pull = 0.8 * area * (1 - ramp(y, 1.1 * end.y, 1.6 * end.y + 0.1)) * (1 - ramp(x, 0, 0.15))  // 比水还蓝的、偏红的,是它自己的颜色
+        let pull = 0.8 * area * (1 - milky) * (1 - ramp(y, 1.1 * end.y, 1.6 * end.y + 0.1)) * (1 - ramp(x, 0, 0.15))  // 比水还蓝的、偏红的,是它自己的颜色。白茫茫的水里亮的也是远处,分不出来,不动
         let hidden = pull * cool * green * min(pow(simd_clamp(x / end.x, 0.001, 1), -0.4) - 1, 0.8)      // 绿水盖住的远处的蓝,还回来一点
         if y < on.y {  // 偏绿
             x += pull * max(on.x - x, 0) * (1 - far) * ramp(y, -0.2, -0.05)
