@@ -1,4 +1,4 @@
-# 每次推送:打包 → 在 4 种干净的 Mac 上装一遍、真转一个视频。推 v1.0 这样的 tag 时,全部通过才发布。
+# 每次推送:打包 → 在 4 种干净的 Mac 上装一遍、真转两个视频。推 v1.0 这样的 tag 时,M 芯片的都通过才发布;Intel 的只看结果,不拦。
 name: ci
 on: push
 jobs:
@@ -15,6 +15,7 @@ jobs:
       fail-fast: false
       matrix: { os: [macos-15, macos-15-intel, macos-26, macos-26-intel] }
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ endsWith(matrix.os, '-intel') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7

@@ -2,6 +2,7 @@
 // ponytail: 一张管到底,适合几秒的片段;几分钟、水色变化大的长片会顾此失彼,真有需要再分段算
 import AVFoundation
 import CoreImage
+import Vision
 import simd
 
 final class Look {
@@ -9,6 +10,17 @@ final class Look {
     fileprivate static let context = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull(), .cacheIntermediates: false])
     static let decode: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange]
 
+    // 水把蓝光折得比绿光多、红光折得少,越靠边三层颜色错开得越多:白边镶上蓝边,小鱼镶上彩边。把红、蓝两层挪回去。
+    // 只挪虚化过的那一份:相机拼颜色时,最细的细节是照着绿抄的,本来就在原位,跟着挪反而会让小白点一边橙一边蓝
+    private static let align = CIKernel(source: """
+        kernel vec4 align(sampler image, sampler soft, vec2 middle, vec2 slip) {
+            vec2 d = destCoord() - middle, e = d * length(d);
+            vec4 c = sample(image, samplerCoord(image)), here = sample(soft, samplerCoord(soft));
+            c.r += sample(soft, samplerTransform(soft, middle + d + slip.x * e)).r - here.r;
+            c.b += sample(soft, samplerTransform(soft, middle + d + slip.y * e)).b - here.b;
+            return c;
+        }
+        """)
     // 视频压缩在平坦的水里留下的色块,补颜色时会被放大。没有细节的地方先把颜色抹匀,亮度不动。同样亮、不同色的边缘算细节,不然鱼的颜色会晕到水里
     private static let calm = CIColorKernel(source: """
         kernel vec4 calm(__sample c, __sample around) {
@@ -25,7 +37,7 @@ final class Look {
         }
         """)
     private let cube = CIFilter(name: "CIColorCube")!
-    private let deepen: Bool
+    private let deepen: Bool, slip: RGB
 
     /// 不需要调色的画面(HDR、普通的 8-bit 视频)返回 nil
     init?(for asset: AVAsset) {
@@ -37,6 +49,7 @@ final class Look {
         cube.setValue(Look.size, forKey: "inputCubeDimension")
         cube.setValue(grade.cube(Look.size), forKey: "inputCubeData")
         deepen = grade.wet > 0.5
+        slip = Frame.slip(frames)
     }
     private static let size = 64
 
@@ -47,10 +60,13 @@ final class Look {
                             [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
         guard let buffer else { return sample }
         CVBufferPropagateAttachments(source, buffer)
-        let image = CIImage(cvPixelBuffer: source, options: [.colorSpace: NSNull()])
+        var image = CIImage(cvPixelBuffer: source, options: [.colorSpace: NSNull()])
+        let half = hypot(image.extent.width, image.extent.height) / 2
+        func soft(_ image: CIImage, _ radius: Double) -> CIImage { image.clampedToExtent().applyingGaussianBlur(sigma: radius * image.extent.width) }
+        if deepen, slip.z > 0, let aligned = Look.align?.apply(extent: image.extent, roiCallback: { $1.insetBy(dx: -0.02 * half, dy: -0.02 * half) }, arguments: [
+            image, soft(image, 0.001), CIVector(x: image.extent.midX, y: image.extent.midY), CIVector(x: slip.x / half, y: slip.z / half)]) { image = aligned }
         func blend(_ kernel: CIColorKernel?, _ image: CIImage, _ radius: Double) -> CIImage {
-            let around = image.clampedToExtent().applyingGaussianBlur(sigma: radius * image.extent.width).cropped(to: image.extent)
-            return deepen ? kernel?.apply(extent: image.extent, arguments: [image, around]) ?? image : image
+            deepen ? kernel?.apply(extent: image.extent, arguments: [image, soft(image, radius).cropped(to: image.extent)]) ?? image : image
         }
         cube.setValue(blend(Look.calm, image, 0.005), forKey: kCIInputImageKey)
         let result = blend(Look.depth, cube.outputImage!, 0.03)
@@ -67,34 +83,86 @@ final class Look {
 
 private typealias RGB = SIMD3<Double>
 
-/// 一帧缩小图。fine 是抽样的原始像素,用来定黑白场;coarse(每格平均 4×4)用来分析颜色,每格还记着细节多少、在画面里多高
+/// 一帧缩小图。fine 是抽样的原始像素,用来定黑白场;coarse(每格平均 4×4)用来分析颜色,每格还记着细节多少、在画面里多高;
+/// sums 是量三层颜色错开多少用的几个和,画面分四块各记各的
 private struct Frame {
-    var fine: [RGB] = [], coarse: [RGB] = [], texture: [Double] = [], height: [Double] = []
+    var fine: [RGB] = [], coarse: [RGB] = [], texture: [Double] = [], height: [Double] = [], sums = [RGB](repeating: RGB(), count: 24)
+    var picture: CGImage?
 
     static func sample(_ asset: AVAsset, _ range: CMTimeRange) -> [Frame] {  // range 是画面的长度,声音可能更长
         let generator = AVAssetImageGenerator(asset: asset)
-        generator.maximumSize = CGSize(width: 384, height: 384)
         generator.appliesPreferredTrackTransform = true  // 竖着拍的也要知道哪边是上
         generator.requestedTimeToleranceBefore = .zero  // 不设的话只给关键帧,短视频里几张会是同一张
         generator.requestedTimeToleranceAfter = .zero
         return [0.08, 0.29, 0.5, 0.71, 0.92].compactMap {
-            (try? generator.copyCGImage(at: range.start + CMTimeMultiplyByFloat64(range.duration, multiplier: $0), actualTime: nil)).map(Frame.init)
+            (try? generator.copyCGImage(at: range.start + CMTimeMultiplyByFloat64(range.duration, multiplier: $0), actualTime: nil)).map {
+                Frame($0, shrink: max(Int((Double(max($0.width, $0.height)) / 384).rounded()), 1))  // 自己缩小:让系统缩,macOS 15 会把颜色糊掉一半,量不出三层颜色错开了多少
+            }
         }
     }
 
-    init(_ image: CGImage) {
-        let width = image.width, height = image.height, w = max(width / 4, 1), h = max(height / 4, 1)
-        var raw = [Float](repeating: 0, count: width * height * 4)
-        Look.context.render(CIImage(cgImage: image, options: [.colorSpace: NSNull()]), toBitmap: &raw, rowBytes: width * 16,
-                            bounds: CGRect(x: 0, y: 0, width: width, height: height), format: .RGBAf, colorSpace: nil)
-        let all = (0..<width * height).map { simd_clamp(RGB(Double(raw[$0 * 4]), Double(raw[$0 * 4 + 1]), Double(raw[$0 * 4 + 2])), RGB(), RGB(repeating: 1)) }
+    /// 红、蓝两层沿半径挪多少,才和绿的对得最齐(最小二乘;角上挪的距离,以半条对角线为 1)。水下拍的,蓝 0.006 到 0.012,红是它的一半、反方向;水上拍的是 0
+    static func slip(_ frames: [Frame]) -> RGB {
+        func measure(_ quarters: Range<Int>) -> (move: RGB, share: Double, detail: Double) {
+            let s = (0..<6).map { k in frames.reduce(RGB()) { sum, f in quarters.reduce(sum) { $0 + f.sums[$1 * 6 + k] } } }
+            let room: RGB = s[0] - s[1] * s[1] / s[2], pull: RGB = s[3] - s[1] * s[4] / s[2], rest: RGB = s[5] - s[4] * s[4] / s[2]
+            guard room.min() > 0, rest.z > 0 else { return (RGB(), 0, 0) }  // 没有细节可量
+            let follow: RGB = (s[4] - s[1] * pull / room) / s[2]  // 红、蓝的细节有多像绿的
+            // 蓝光自己也散开了,小图里量到的偏多;全挪会反过来镶黄边
+            return (-0.75 * pull / room / simd_max(follow, RGB(repeating: 0.1)), pull.z * pull.z / (room.z * rest.z), s[2].y)
+        }
+        let all = measure(0..<4)  // share:蓝和绿的差别里,挪一挪就能消掉的占多少。太少的、细节太少的,是凑巧
+        guard all.move.z > 0 else { return RGB() }
+        // 裁过的片子,镜头中心不在画面正中,四个角要挪的不一样。对不上就不挪
+        let least = (0..<4).map { measure($0..<$0 + 1) }.filter { $0.detail > 0.1 * all.detail }.map(\.move.z).min() ?? 0
+        let blue = min(all.move.z, 0.015) * ramp(all.share, 0.08, 0.18) * ramp(all.detail, 0.2, 1.5) * ramp(least / all.move.z, 0.2, 0.7)
+        return RGB(simd_clamp(all.move.x, -blue, 0), 0, blue)
+    }
+
+    /// 系统自带的识图觉得这是水下的把握,0 到 1。认不了就当没看见
+    var underwater: Double {
+        let request = VNClassifyImageRequest()
+        guard let picture, (try? VNImageRequestHandler(cgImage: picture).perform([request])) != nil else { return 0 }
+        return Double(request.results?.first { $0.identifier == "underwater" }?.confidence ?? 0)
+    }
+
+    init(_ image: CGImage, shrink n: Int = 1) {
+        picture = image
+        let width = max(image.width / n, 1), height = max(image.height / n, 1), w = max(width / 4, 1), h = max(height / 4, 1)
+        var raw = [SIMD4<Float>](repeating: SIMD4(), count: image.width * image.height)
+        Look.context.render(CIImage(cgImage: image, options: [.colorSpace: NSNull()]), toBitmap: &raw, rowBytes: image.width * 16,
+                            bounds: CGRect(x: 0, y: 0, width: image.width, height: image.height), format: .RGBAf, colorSpace: nil)
+        let all = (0..<width * height).map { i -> RGB in
+            var sum = SIMD4<Float>(), count: Float = 0
+            for y in (i / width * n)..<min(i / width * n + n, image.height) { for x in (i % width * n)..<min(i % width * n + n, image.width) { sum += raw[y * image.width + x]; count += 1 } }
+            return simd_clamp(RGB(Double(sum.x), Double(sum.y), Double(sum.z)) / Double(count), RGB(), RGB(repeating: 1))
+        }
         // 全黑的帧、横屏放进竖屏留下的黑边不算画面,不然白天会被当成夜潜。黑边旁边两三行是缩小时混出来的,也不要。
         // 黑边是全黑的;夜里没照到灯的水再暗也不到全黑,不能裁
         let lit = all.indices.filter { all[$0].max() > 0.05 }, xs = lit.map { $0 % width }, ys = lit.map { $0 / width }
         guard let left = xs.min(), let top = ys.min(), let right = xs.max(), let bottom = ys.max() else { return }
         if right - left + 1 < width || bottom - top + 1 < height, all.contains(where: { $0.max() < 0.01 }) {
-            if let picture = image.cropping(to: CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1).insetBy(dx: 3, dy: 3)) { self = Frame(picture) }
+            let inside = CGRect(x: left * n, y: top * n, width: (right - left + 1) * n, height: (bottom - top + 1) * n).insetBy(dx: Double(3 * n), dy: Double(3 * n))
+            if let picture = image.cropping(to: inside) { self = Frame(picture, shrink: n) }
+            sums = sums.map { _ in RGB() }  // 有黑边的不对齐:贴着黑边的地方会采到黑,镶出一条黄线
             return
+        }
+        func soft(_ n: Int) -> [RGB] {
+            all.indices.map { i in
+                let x = i % width, y = i / width
+                var sum = RGB()
+                for v in y - n...y + n { for u in x - n...x + n { sum += all[min(max(v, 0), height - 1) * width + min(max(u, 0), width - 1)] } }
+                return sum / Double((2 * n + 1) * (2 * n + 1))
+            }
+        }
+        let sharp = zip(soft(1), soft(3)).map { $0 - $1 }
+        for i in sharp.indices where abs(sharp[i].y) > 0.02 {  // 没有细节的地方只剩噪点
+            let x = i % width, y = i / width, dx = Double(x) + 0.5 - Double(width) / 2, dy = Double(y) + 0.5 - Double(height) / 2
+            guard min(x, y, width - 1 - x, height - 1 - y) > 3 else { continue }
+            let across = (sharp[i + 1].y - sharp[i - 1].y) * dx, down = (sharp[i + width].y - sharp[i - width].y) * dy
+            let c = sharp[i], g = RGB(repeating: c.y), move = RGB(repeating: (across + down) * hypot(dx, dy) / hypot(Double(width), Double(height)))
+            let quarter = (x < width / 2 ? 0 : 1) + (y < height / 2 ? 0 : 2)
+            for (k, v) in [move * move, move * g, g * g, c * move, c * g, c * c].enumerated() { sums[quarter * 6 + k] += v }
         }
         fine = stride(from: 0, to: all.count, by: 17).map { all[$0] }
         coarse = (0..<w * h).map { i in
@@ -121,12 +189,14 @@ private struct Grade {
     private var flat = 0.0, night = 0.0                        // 画面多灰;是不是夜潜
     private var veil = RGB(), noise = 0.0                      // 雾的颜色;比这还暗的地方颜色不可信
     private var red = 0.0, blue = 0.0                          // 红、蓝补多少(对数)
-    private var guess = 0.0, least = 0.0, free = 0.0           // 红快没了,多大程度靠推断;红最少少到哪;红是真的(没怎么补),封顶放宽
+    private var guess = 0.0, least = 0.0, free = 0.0           // 红快没了,多大程度靠推断;红最少少到哪;红是真的(没怎么补)
+    private var own = 0.0                                      // 1 = 相机自己已经把颜色调平了:白平衡只补一半,主要是去雾、拉层次、带水色
     private var neutral = (r: 0.0, b: 0.0)                     // 主体的白平衡:补之前的 ln(红/绿),补之后的 ln(蓝/绿)
     private var turn = 0.0, strength = 1.0                     // 开阔水面的色相转多少、浓多少
     private var sea = (x: -1.0, y: 0.05, light: 1.0)           // 它自己的 ln(红/绿)、ln(蓝/绿)和亮度
     private var green = 0.0                                    // 水原来有多绿:1 = 绿水,0 = 蓝水
     private var area = 0.0, line = -4.0, level = 0.5           // 开阔水面占多少;隔着水的灰东西,红、蓝往水色变的比例;成品里水面多亮
+    private var close = 0.0                                    // 1 = 凑近了拍,看不见开阔水面(夜潜不算)
     private var tint = 0.0                                     // 水色比这还淡的,当它是灰的
     private var milky = 0.0                                    // 水多白:1 = 白茫茫的,最暗的地方也是亮的
     private var exposure = 1.0, pivot = 0.0, contrast = 1.0    // 曝光;中间调的位置;它以上的反差
@@ -135,20 +205,33 @@ private struct Grade {
         let px = frames.flatMap(\.coarse), detail = frames.flatMap(\.texture), up = frames.flatMap(\.height), fine = frames.flatMap(\.fine)
         guard !px.isEmpty else { return nil }  // 整段全黑
         let y = px.map(luma), y50 = percentile(y, 50)
-        // ponytail: 剪过的大疆视频里没有 log 标记,只能看画面:D-Log M 没有死黑。猜错了有「自动调色」的勾可以去掉
-        let log = deep && mean(fine.filter { $0.max() > 0.15 }.map { $0.min() < 0.02 ? 1 : 0 }) < 0.015
+        let cool = mean(px.map { $0.x < min($0.y, $0.z) ? 1 : 0 })
+        // ponytail: 剪过的大疆视频里没有 log 标记,只能看画面:D-Log M 没有死黑。猜错了有「自动调色」的勾可以去掉。深水里红本来就会到 0,那就只看绿和蓝
+        let redless = cool > 0.9 && percentile(fine.map(\.y), 1) > 0.06
+        // 微信传的会被压成 8-bit。又淡又灰、没有死黑死白,识图也说在水下的,照样当 D-Log M
+        lazy var sight = frames.map(\.underwater).max() ?? 0
+        let pale = saturation(px) < 0.5 && percentile(fine.map { $0.min() }, 1) > 0.05 && percentile(fine.map { $0.max() }, 99) < 0.9
+        let log = (deep || pale && sight > 0.4) && mean(fine.filter { $0.max() > 0.15 }.map { min(redless ? 1 : $0.x, $0.y, $0.z) < 0.02 ? 1 : 0 }) < 0.015
         stock = log ? .log : .plain
         // 水下的特征:连亮的地方都缺红。天空和海面虽然也蓝,但云、浪花、船是白的
-        let warmth = px.map { $0.x / max($0.y, $0.z, 0.02) }, cool = mean(px.map { $0.x < min($0.y, $0.z) ? 1 : 0 })
+        let warmth = px.map { $0.x / max($0.y, $0.z, 0.02) }
         let lit = percentile(warmth, 80, y.map { $0 * $0 * $0 + 1e-12 })
         // 夜潜:画面暗,看得清的地方又偏绿。没照到灯的水只有噪点,颜色不算数;偏蓝的是傍晚;亮处太缺红的是白天从洞里往外拍
         let seen = mean(px, y.map { ramp($0, 0.045, 0.075) + 1e-9 }) + RGB(repeating: 1e-6)
         // 灯照亮的珊瑚占满画面时没那么暗,所以绿得明确、又不像白天水下的,亮一点也算
         let lean = Foundation.log(seen.y / seen.x), sure = log ? ramp(lean, 0.05, 0.10) * ramp(lit, 0.72, 0.82) : 0
-        night = (1 - ramp(y50 - 0.10 * sure, 0.19, 0.29)) * (1 - ramp(percentile(y, 10) - 0.07 * sure, 0.09, 0.16)) * (log ? ramp(lit, 0.42, 0.58) : 1)
-        night *= ramp(lean, -0.02, 0.03) * (1 - ramp(Foundation.log(seen.z / seen.y), 0, 0.1))
+        let dark = (1 - ramp(y50 - 0.10 * sure, 0.19, 0.29)) * (1 - ramp(percentile(y, 10) - 0.07 * sure, 0.09, 0.16)) * (log ? ramp(lit, 0.42, 0.58) : 1)
+            * (1 - ramp(Foundation.log(seen.z / seen.y), 0, 0.1))
+        night = dark * ramp(lean, -0.02, 0.03)
         if log {
-            wet = max(1 - ramp(lit, 0.72, 0.82), ramp(cool, 0.90, 0.95) * (1 - ramp(lit, 0.80, 0.83)), night)
+            // 浅的浑绿水里红还在,但最暗的地方都又亮又绿;陆地上的雾再大也是灰的。草和树叶缺的是蓝。红绿蓝要取自同一批最暗的格子:蓝天缺红、黄土缺蓝,分开取就凑成绿的了
+            let dim = percentile(y, 3), low = mean(px, y.map { $0 <= dim ? 1 : 0 }) + RGB(repeating: 1e-6)
+            let murky = ramp(low.y, 0.29, 0.39) * (1 - ramp(low.x / low.y, 0.80, 0.92)) * ramp(low.z / low.y, 0.55, 0.62) * (1 - ramp(low.z / low.y, 0.95, 1)) * (1 - ramp(low.x / low.z, 1.2, 1.35))
+            wet = max(1 - ramp(lit, 0.72, 0.82), ramp(cool, 0.90, 0.95) * (1 - ramp(lit, 0.80, 0.83)), murky, night)
+            if wet < 1 {  // 相机的自动白平衡把水色拉平了,光看颜色认不出来,让系统的识图再看一眼
+                let sure = ramp(sight, 0.2, 0.4)
+                (own, night, wet) = (sure * (1 - wet), max(night, sure * dark), max(wet, sure))
+            }
             flat = 1 - ramp(saturation(px), 0.65, 0.90)
         } else {  // 普通画面和成品,只碰明显偏青偏绿的
             wet = percentile(warmth, 90) < 0.72 && cool > 0.93 ? 1 : 0
@@ -160,14 +243,16 @@ private struct Grade {
         let darkest = RGB(percentile(light.map(\.x), 1), percentile(light.map(\.y), 1), percentile(light.map(\.z), 1))
         let before = px.map { oklab(stock.show($0)) }, polar = before.map(Polar.init)
         // 成品的黑、中间调、白各该多亮
-        let shade = percentile(fine.map { oklab(stock.show($0)).x }, 1), black = mix(simd_clamp(shade, 0.10, 0.19), 0.08, night)
+        let shade = percentile(fine.map { oklab(stock.show($0)).x }, 1)
         milky = ramp(shade, 0.35, 0.55)
+        let black = mix(interp(shade, [0.1, 0.2, 0.4, 0.55], [0.20, 0.25, 0.27, 0.29]), 0.08, night)  // 好照片里最暗的地方也看得见东西,不压死
         let middle = mix(interp(y50, [0.05, 0.12, 0.2, 0.26, 0.35, 0.5, 0.7], [0.23, 0.34, 0.42, 0.47, 0.53, 0.61, 0.70]),
                          interp(y50, [0.05, 0.12, 0.2, 0.3], [0.13, 0.20, 0.31, 0.44]), night)
-        let white = stock.code(interp(y50, [0.1, 0.3, 0.6], [0.82, 0.88, 0.92]))
+        let white = stock.code(interp(y50, [0.1, 0.3, 0.6], [0.805, 0.865, 0.905]))
 
         // 几个量互相影响,所以边调边看,几轮就稳定了
         var fog = 0.6, twist = 0.1, push = 1.0, alone = 0.0
+        let densest = mix(0.9, 0.6, own)
         for _ in 0..<12 {
             veil = darkest * fog
             let clean = light.map { simd_max($0 - veil, RGB()) }, Y = clean.map(luma), top = max(percentile(Y, 98), 1e-6), e = 0.02 * mean(Y) + 1e-4
@@ -198,6 +283,7 @@ private struct Grade {
             red = (simd_clamp(-r0, -0.2, 3) - (left > 0 ? 0.85 : 0.5) * left) * (1 - 0.5 * calm)
             free = 1 - ramp(red, 0.25, 0.7)
             red += 0.09 * (1 - free)  // 红缺得多的,这样估出来总是略少,沙子会发绿
+            blue -= 0.05 * close * (1 - free)  // 好照片里,近处的东西平均都略偏黄,不是正灰
 
             // 阳光透下来的亮水面可以变白,不能变米色:有它就少补红
             let usual = percentile(Y, 75, zip(bright, detail).map { $0 * $1 + 1e-9 })
@@ -205,6 +291,8 @@ private struct Grade {
             let sun = ramp(mean(glow), 0.01, 0.06) * (1 - night), shine = zip(Y, glow).map { $0 * $1 + 1e-12 }
             red -= sun * (1 - free) * max(red + percentile(r, 90, shine) + 0.6 - 0.6 * max(percentile(b, 50, shine) + blue, 0), 0)
             if blue < 0 { blue *= 1 - sun }
+            (red, blue, free) = (red * (1 - 0.5 * own), blue * (1 - 0.5 * own), mix(free, 1, own))  // 相机拉平的常常差一点:只补一半,全补会发粉
+            neutral.b = mix(neutral.b, max(b0 + blue, 0), own)
 
             // 开阔的水:没有细节、靠上、比主体更缺红。绿的往蓝带一点,蓝的基本不动
             var open = px.indices.map { i -> Double in
@@ -213,14 +301,15 @@ private struct Grade {
             }
             area = ramp(mean(open, up.map { ramp($0, 0.7, 0.8) }), 0.2, 0.45)
             for i in open.indices { open[i] = open[i] * (0.15 + 0.85 * ramp(up[i], 0.25, 0.6)) + 1e-9 }
-            let own = Polar(mean(before, open)), full = interp(own.h, [170, 200, 232], [0.095, 0.105, 0.120])
+            let own = Polar(mean(before, open)), full = interp(own.h, [170, 200, 232], [0.081, 0.089, 0.102])
             guard log || own.h < 225 else { return nil }  // 普通画面,水已经是蓝的:本来就好看,或者是调好的成品,别动
             alone = ramp(own.h, 215, 235) * (1 - ramp(mean(detail, bright), 0.12, 0.27)) * (1 - ramp(r0 - mean(r, open), 0.1, 0.5)) * (1 - night)
-            let hue = mix(interp(own.h, [160, 180, 195, 210, 225, 240, 255], [231, 233, 234, 235, 237, 241, 245]), 232, night)
-            let chroma = mix(max(min(simd_clamp(own.c, 0.85 * full, full), 1.4 * own.c), 0.85 * own.c * ramp(own.h, 228, 238)), 0.02, night)
+            let hue = mix(interp(own.h, [160, 180, 195, 210, 225, 240, 255], [231, 233, 234, 235, 237, 243, 250]), 232, night)
+            let chroma = mix(max(min(simd_clamp(own.c, 0.85 * full, full), 1.4 * own.c), 0.72 * own.c * ramp(own.h, 228, 238)), 0.02, night)
             green = 1 - ramp(own.h, 190, 225)
             (turn, strength) = (twist * area, 1 + (push - 1) * area)
-            (least, tint) = (mix(0.25, 2, area), mix(0.22, 0.14, max(area, night)))
+            close = (1 - area) * (1 - night)
+            (least, tint) = (mix(0.25, 2, area), mix(0.14, 0.12, close))
             line = max(min(mean(r, open) + red, -0.25) / max(mean(b, open) + blue, 0.05), -4)
             sea.light = mean(clean.map(\.y), open)
             let water = light.map(balance)
@@ -230,13 +319,13 @@ private struct Grade {
             let target = stock.code(middle - 0.015 * ramp(own.h, 205, 225) * (1 - night))  // 蓝水深一点才好看
             exposure = simd_clamp(min(stock.curve.light(target) / median, 1.6 * stock.curve.light(white) / high), 0.2, 8)
             pivot = stock.curve.code(median * exposure)
-            contrast = simd_clamp((white - pivot) / max(stock.curve.code(high * exposure) - pivot, 0.02), 0.7, mix(mix(1.2, 1.4, milky), 1.06, night))
+            contrast = 0.97 * simd_clamp((white - pivot) / max(stock.curve.code(high * exposure) - pivot, 0.02), 0.7, mix(mix(1.2, 1.4, milky), 1.06, night))
 
             let now = Polar(mean(light.map { oklab(stock.show(expose($0))) }, open)), dark = percentile(spots.map { oklab(stock.show(expose($0))).x }, 1)
             level = max(now.l, 0.45)
             twist = simd_clamp(twist + 0.01 * remainder(hue - now.h, 360), -0.35, 0.35)
             push = simd_clamp(push * simd_clamp(chroma / max(now.c, 0.01), 0.5, 2).squareRoot(), 0.3, 1.6)
-            fog = simd_clamp(fog + 1.2 * (dark - black), 0.2, 0.9)
+            fog = simd_clamp(fog + 1.2 * (dark - black), 0, densest)
         }
         flat = max(flat, 0.6 * wet)
         wet *= 1 - alone  // 清澈蓝水里几乎没有主体(剪影、逆光):没有东西可以校准,只套大疆 LUT;本来就艳的只套六成,套满了蓝得刺眼
@@ -259,12 +348,13 @@ private struct Grade {
         let c = simd_max(light - veil, RGB()) + noise
         let r = Foundation.log(c.x / c.y)
         var x = r + red, y = Foundation.log(c.z / c.y) + blue
+        let shot = (x: x, y: y)
         // 比主体还不缺红、又偏蓝的,是粉色紫色的东西。红补过头会变成假的紫红,收一收;红本来就是真的(不用怎么补),少收。夜里红补得多的,那是灯前的水,不收
         let pink = ramp(r - neutral.r, 0, 0.3) * ramp(y - neutral.b, 0, 0.1) * (1 - 0.5 * free) * (1 - night * (1 - free))
         y += (neutral.b - y) * pink
         if x > 0 { x *= 1 - 0.7 * pink }
-        // 这种蓝绿比例的东西通常有多红:偏黄的带点红;偏蓝的,要么本来就蓝,要么是隔着水的灰东西,越远越像水,颜色才有远近
-        let z = y > 0 ? y * y * y / (y * y + tint * tint) : y, usual = z < 0 ? min(-0.32 * z, 0.3) : mix(-0.3 * z - 4.5 * z * z, z * line, area)
+        // 这种蓝绿比例的东西通常有多红:偏黄的带点红(不带就成了芥末色);偏蓝的,要么本来就蓝,要么是隔着水的灰东西,越远越像水,颜色才有远近
+        let z = y > 0 ? y * y * y / (y * y + tint * tint) : y, usual = z < 0 ? min(-0.32 * z + 0.08 * (1 - night) * ramp(-z, 0, 0.1), 0.3) : mix(-0.3 * z - 4.5 * z * z, z * line, area)
         x = max(x, usual - mix(0.25, least, ramp(y, -0.4, -0.1)))
         var lean = guess
         if usual > x {  // 看得见水、红又还在的时候,偏青的多半是远,不是缺红:少补一点,远处才有水色。比水暗的黄绿东西除外,那是珊瑚
@@ -272,27 +362,24 @@ private struct Grade {
             lean = max(guess * mix(1, ramp(guess, 0.25, 0.65), area), 0.7 * area * (1 - milky) * coral)
         }
         x = mix(x, max(usual, -3), lean)
-        let most = 0.03 + 0.45 * free + 0.2 * ramp(-y, 0, 0.3) - max(y, 0)  // 这样的水里不可能有更红的东西了。红本来就在的,放宽,但也不许红得发假
+        let most = 0.03 + 0.2 * ramp(-y, 0, 0.3) - max(y, 0)  // 水里很少有更红的东西了,再红就发假
         let real = ramp(r - neutral.r, 1.6, 2.4) * ramp(light.x, 0.015, 0.04)  // 除非相机真的拍到了:比主体红得多,又不是暗处的噪点。橙色面镜、红气管。只是离得近、少隔点水的(海龟的鳍)没这么红
-        x -= 0.7 * (1 - 0.3 * free) * (1 - 0.6 * real) * 0.06 * log1p(exp((x - most) / 0.06))
-        let hint = tint * (1 - 0.5 * area * ramp(-y, 0, 0.1)), color = x * x + y * y, keep = color / (color + hint * hint)  // 只带一点点颜色的,当它是灰的:沙、手、白肚皮。远处珊瑚的一点黄留着,全收掉会显得发粉
-        return (x * keep, y * keep, c.y)
+        x -= 0.7 * (1 - 0.6 * real) * 0.06 * log1p(exp((x - most) / 0.06))
+        let hint = tint * (1 - (0.5 - 0.1 * close) * (1 - night) * ramp(-y, 0, 0.1)), color = x * x + y * y, keep = color / (color + hint * hint)  // 只带一点点颜色的,当它是灰的:沙、手、白肚皮。远处珊瑚的一点黄留着,全收掉会显得发粉
+        return (mix(x * keep, shot.x, 0.7 * own), mix(y * keep, shot.y, 0.7 * own), c.y)
     }
 
     /// 再调水色:越接近这段视频里海水自己的颜色,越按海水来调
     private func clear(_ light: RGB) -> RGB {
         var (x, y, bright) = balance(light)
-        let fringe = milky * ramp(y - sea.y, 0.1, 0.3)  // 白茫茫的水里比水还蓝的,多半是镜头给白边镶的蓝边:不当水来加蓝,再收一半。没全收,是给蓝色的鱼留的
-        x *= 1 - 0.5 * fringe
-        y -= 0.5 * fringe * (y - sea.y)
-        let water = simd_clamp(x / sea.x, 0, 1) * (1 - fringe), near = strength < 1 ? min(2.5 * water, 1) : water  // 收淡的时候,隔着水的主体一起收,才不会和海水糊成一片
+        let water = simd_clamp(x / sea.x, 0, 1), near = strength < 1 ? min(2.5 * water, 1) : water  // 收淡的时候,隔着水的主体一起收,才不会和海水糊成一片
         x *= 1 + (strength - 1) * near
         y += turn * water
         // 灰东西隔着水看,颜色总在「灰」到「水色」的一条线上。不在线上的:亮的是白肚皮、沙子,拉回灰;暗的是远处,拉向水色
         let end = (x: min(sea.x * strength, -0.25), y: max(sea.y + turn, 0.05)), bend = expm1(end.y) / -expm1(end.x)
         let on = (x: Foundation.log(max(1 - expm1(max(y, 0)) / bend, exp(end.x))), y: log1p(-expm1(min(x, 0)) * bend))
         let far = max(1 - ramp(bright / sea.light, 0.6, 1.05), ramp(water, 0.5, 0.9)), cool = far * ramp(y, -0.05, 0.08)
-        let pull = 0.8 * area * (1 - milky) * (1 - ramp(y, 1.1 * end.y, 1.6 * end.y + 0.1)) * (1 - ramp(x, 0, 0.15))  // 比水还蓝的、偏红的,是它自己的颜色。白茫茫的水里亮的也是远处,分不出来,不动
+        let pull = 0.8 * area * (1 - own) * (1 - milky) * (1 - ramp(y, 1.1 * end.y, 1.6 * end.y + 0.1)) * (1 - ramp(x, 0, 0.15))  // 比水还蓝的、偏红的,是它自己的颜色。白茫茫的水里亮的也是远处,分不出来,不动
         let hidden = pull * cool * green * min(pow(simd_clamp(x / end.x, 0.001, 1), -0.4) - 1, 0.8)      // 绿水盖住的远处的蓝,还回来一点
         if y < on.y {  // 偏绿
             x += pull * max(on.x - x, 0) * (1 - far) * ramp(y, -0.2, -0.05)
@@ -318,14 +405,18 @@ private struct Grade {
     private func finish(_ c: RGB) -> RGB {
         var p = Polar(oklab(c))
         // 海水越亮越淡,一直很艳就像染的。绿水里的蓝是补出来的,收得更多;过头的蓝往回转一点,免得发紫
-        p.h -= 0.8 * max(p.h - mix(240, 232, green), 0) * (1 - ramp(p.h, 265, 295))
+        p.h -= 0.8 * max(p.h - mix(246, 232, green), 0) * (1 - ramp(p.h, 265, 295))
         let steps = [0.5, 0.65, 0.75, 0.85, 1], most = mix(interp(p.l, steps, [0.16, 0.15, 0.125, 0.10, 0.05]), interp(p.l, steps, [0.157, 0.14, 0.103, 0.076, 0.039]), green)
         if p.c > 0.7 * most { p.c = mix(p.c, most * (0.7 + 0.3 * tanh((p.c / most - 0.7) / 0.3)), ramp(p.h, 170, 195) * (1 - ramp(p.h, 240, 262))) }
         // 背光的、远处的暗东西,不能比水还蓝
         p.c *= 1 - 0.8 * area * ramp(p.h, 185, 205) * (1 - ramp(p.h, 280, 310)) * (1 - ramp(p.l, 0.12, mix(0.8, 1, green) * level))
         p.c *= 0.15 + 0.85 * ramp(p.l, 0.06, 0.42)
-        p.c *= 1 - 0.2 * (1 - free) * (1 - ramp(p.h, 115, 150))
+        p.c *= 1 - (0.2 - 0.05 * close) * (1 - free) * (1 - ramp(p.h, 115, 150))
         p.c *= 1 - night * mix(0.6, 0.3, ramp(p.h, 205, 230)) * ramp(p.h, 60, 120) * (1 - ramp(p.h, 320, 350))
+        // 最后整体收着点,太艳太亮就假了:越亮的海水收得越多,也压暗一点;红、橙收得比别的颜色多
+        let blue = ramp(p.h, 180, 210) * (1 - ramp(p.h, 270, 300)), warm = max(1 - ramp(p.h, 80, 115), ramp(p.h, 325, 350)), bright = blue * ramp(p.l, 0.5, 0.75)
+        p.l -= 0.04 * bright * ramp(p.c, 0.02, 0.09)
+        p.c *= 1 - 0.15 * bright - 0.18 * warm - 0.1 * (1 - blue) * (1 - warm)
         return p.sRGB
     }
 }

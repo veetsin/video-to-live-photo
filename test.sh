@@ -32,12 +32,25 @@ find "$library/originals" -type f
 echo "图库里的实况照片:转换前 $before,转换后 $(count)"
 [ "$(count)" -ge $((before + 2)) ]
 
-# 封面缩成 1 个像素看平均颜色:原片的红只有绿的三分之一,调过色就不该再这样
+# 封面缩成 1 个像素看平均颜色(BMP 里的顺序是蓝绿红):原片的红只有绿的三分之一,调过色就不该再这样
 covers="$(find "$library/originals" -type f ! -name '*.mov')"
 [ "$(wc -l <<<"$covers")" -ge 2 ]
+average() { rm -f pixel.bmp; sips -z 1 1 -s format bmp "$1" --out pixel.bmp >/dev/null; tail -c 4 pixel.bmp | od -An -tu1; }
 while read -r photo; do
-  sips -z 1 1 -s format bmp "$photo" --out pixel.bmp >/dev/null
-  read -r blue green red _ <<<"$(tail -c 4 pixel.bmp | od -An -tu1)"
+  read -r blue green red _ <<<"$(average "$photo")"
   echo "$(basename "$photo") 平均颜色:红 $red 绿 $green 蓝 $blue"
   [ $((red * 2)) -gt "$green" ]
 done <<<"$covers"
+
+# 水下那张的右下角有块白板,原片里三层颜色错开了,下边是蓝的。对齐了就该是白的:没对齐时红只有蓝的三成,
+# 对齐了是七成五到九成(macOS 15 和 26 读出来的颜色差一个像素,这么小的样片上看得出来)
+board=0
+while read -r photo; do
+  sips -g pixelHeight "$photo" | grep -q 'pixelHeight: 1280' || continue
+  sips --cropOffset 1199 600 -c 4 40 -s format png "$photo" --out board.png >/dev/null
+  read -r blue green red _ <<<"$(average board.png)"
+  echo "白板的下边:红 $red 绿 $green 蓝 $blue"
+  [ $((red * 2)) -gt "$blue" ]
+  board=1
+done <<<"$covers"
+[ "$board" = 1 ]
