@@ -189,12 +189,14 @@ private struct Grade {
     private var flat = 0.0, night = 0.0                        // 画面多灰;是不是夜潜
     private var veil = RGB(), noise = 0.0                      // 雾的颜色;比这还暗的地方颜色不可信
     private var red = 0.0, blue = 0.0                          // 红、蓝补多少(对数)
+    private var hold = (r: 0.0, b: 0.0), seaRed = 0.0          // 海水的红、蓝要少补多少;它补之前的 ln(红/绿)
     private var guess = 0.0, least = 0.0, free = 0.0           // 红快没了,多大程度靠推断;红最少少到哪;红是真的(没怎么补)
     private var own = 0.0                                      // 1 = 相机自己已经把颜色调平了:白平衡只补一半,主要是去雾、拉层次、带水色
     private var neutral = (r: 0.0, b: 0.0)                     // 主体的白平衡:补之前的 ln(红/绿),补之后的 ln(蓝/绿)
     private var turn = 0.0, strength = 1.0                     // 开阔水面的色相转多少、浓多少
     private var sea = (x: -1.0, y: 0.05, light: 1.0)           // 它自己的 ln(红/绿)、ln(蓝/绿)和亮度
     private var green = 0.0                                    // 水原来有多绿:1 = 绿水,0 = 蓝水
+    private var surface = 0.0                                  // 1 = 抬头拍到了阳光透下来的亮水面
     private var area = 0.0, line = -4.0, level = 0.5           // 开阔水面占多少;隔着水的灰东西,红、蓝往水色变的比例;成品里水面多亮
     private var close = 0.0                                    // 1 = 凑近了拍,看不见开阔水面(夜潜不算)
     private var tint = 0.0                                     // 水色比这还淡的,当它是灰的
@@ -250,17 +252,29 @@ private struct Grade {
                          interp(y50, [0.05, 0.12, 0.2, 0.3], [0.13, 0.20, 0.31, 0.44]), night)
         let white = stock.code(interp(y50, [0.1, 0.3, 0.6], [0.805, 0.865, 0.905]))
 
-        // 几个量互相影响,所以边调边看,几轮就稳定了
+        // 抬头拍到的水面是灯,不是主体:量主体、定水色都不算它,不然人和鱼会又暗又灰蓝
+        let typical = max(percentile(light.map(luma), 50), 1e-6)  // 水面比画面一般的亮度亮好几倍
+        let lack = light.map { -Foundation.log(max($0.x, 1e-6) / max($0.y, 1e-6)) }, blind = ramp(percentile(lack, 50), 0.5, 1)
+        let rest = px.indices.map { i -> Double in
+            guard log else { return 1 }  // 普通画面亮的地方早就过曝,认不准,照旧
+            let air = px[i].max() < 0.97 ? blind * (1 - ramp(lack[i], 0.05, 0.3)) : 0  // 整幅缺红,这里亮却不缺:半水半空拍到的天、云、船,不是水面。死白的看不出颜色(多半是太阳),照水面算
+            return 1 - (1 - night) * (1 - air) * ramp(luma(light[i]) / typical, 2.5, 5) * ramp(up[i], 0.35, 0.65)
+        }
+        surface = ramp(1 - mean(rest), 0.002, 0.02)
+
+        // 几个量互相影响,所以边调边看。固定 12 轮:多数片子已经稳定;拍到亮水面的,水色还在慢慢变淡,改轮数会改样子
         var fog = 0.6, twist = 0.1, push = 1.0, alone = 0.0
         let densest = mix(0.9, 0.6, own)
         for _ in 0..<12 {
             veil = darkest * fog
-            let clean = light.map { simd_max($0 - veil, RGB()) }, Y = clean.map(luma), top = max(percentile(Y, 98), 1e-6), e = 0.02 * mean(Y) + 1e-4
-            noise = 0.05 * e
+            let clean = light.map { simd_max($0 - veil, RGB()) }, Y = clean.map(luma), top = max(percentile(Y, 98), 1e-6), average = mean(Y, rest)
+            let floor = 0.02 * average + 1e-4, e = floor * (1 - 0.75 * surface)  // 垫一点底,暗处的噪点才不会算出离谱的颜色。抬头拍的人背着光,红只剩绿的二十分之一,垫多了会把红估高、补少,脸就发蓝
+            noise = 0.05 * floor
             let r = clean.map { Foundation.log(($0.x + e) / ($0.y + e)) }, b = clean.map { Foundation.log(($0.z + e) / ($0.y + e)) }
+            let steady = clean.map { Foundation.log(($0.x + floor) / ($0.y + floor)) }  // 海水的红差不多没了,垫少了只剩噪点:拿它和主体比,照旧垫
 
             // 白平衡看被照亮的主体,不看水:白天是有细节的地方,夜里是灯照亮的地方。先找出不太缺红的那些,再从里面取又亮又普通的(沙、白肚皮)
-            let bright = Y.map { min($0, top) }, subject = zip(bright, detail).map { $0 * (0.08 + mix($1, $0 / top, night)) }
+            let bright = Y.map { min($0, top) }, subject = px.indices.map { rest[$0] * bright[$0] * (0.08 + mix(detail[$0], bright[$0] / top, night)) }
             let near = percentile(r, 65 - 15 * night, subject)
             let lit = zip(subject, r).map { $0 * ramp($1 - near, -0.45, -0.10) + 1e-9 }, r0 = percentile(r, 50, lit)
             let b0 = simd_clamp(percentile(b, 50, lit), -1.2, 1.2)  // 比这还黄、还蓝的,是黄鱼、蓝鱼自己的颜色,不是水染的
@@ -285,13 +299,12 @@ private struct Grade {
             red += 0.09 * (1 - free)  // 红缺得多的,这样估出来总是略少,沙子会发绿
             blue -= 0.05 * close * (1 - free)  // 好照片里,近处的东西平均都略偏黄,不是正灰
 
-            // 阳光透下来的亮水面可以变白,不能变米色:有它就少补红
-            let usual = percentile(Y, 75, zip(bright, detail).map { $0 * $1 + 1e-9 })
-            let glow = px.indices.map { (1 - detail[$0]) * ramp(up[$0], 0.3, 0.7) * ramp(Y[$0], 0.6 * usual, 1.3 * usual) * ramp(b[$0], -0.10, 0.15) }
-            let sun = ramp(mean(glow), 0.01, 0.06) * (1 - night), shine = zip(Y, glow).map { $0 * $1 + 1e-12 }
-            red -= sun * (1 - free) * max(red + percentile(r, 90, shine) + 0.6 - 0.6 * max(percentile(b, 50, shine) + blue, 0), 0)
-            if blue < 0 { blue *= 1 - sun }
-            (red, blue, free) = (red * (1 - 0.5 * own), blue * (1 - 0.5 * own), mix(free, 1, own))  // 相机拉平的常常差一点:只补一半,全补会发粉
+            // 有没有阳光透下来的亮水面
+            let usual = percentile(Y, 75, px.indices.map { rest[$0] * bright[$0] * detail[$0] + 1e-9 })
+            let glow = px.indices.map { max(1 - rest[$0], (1 - detail[$0]) * ramp(up[$0], 0.3, 0.7) * ramp(Y[$0], 0.6 * usual, 1.3 * usual) * ramp(b[$0], -0.10, 0.15)) }
+            let sun = ramp(mean(glow), 0.01, 0.06) * (1 - night)
+            let share = 1 - 0.5 * own  // 相机拉平的常常差一点:只补一半,全补会发粉
+            (red, blue, free) = (red * share, blue * share, mix(free, 1, own))
             neutral.b = mix(neutral.b, max(b0 + blue, 0), own)
 
             // 开阔的水:没有细节、靠上、比主体更缺红。绿的往蓝带一点,蓝的基本不动
@@ -299,23 +312,34 @@ private struct Grade {
                 let p = polar[i], color = ramp(p.h, 140, 165) * (1 - ramp(p.h, 275, 300)) * ramp(p.c, 0.015, 0.05) * ramp(p.l, 0.12, 0.30)
                 return (1 - detail[i]) * color * max(ramp(r0 - r[i], 0.10, 0.45), sun)
             }
-            area = ramp(mean(open, up.map { ramp($0, 0.7, 0.8) }), 0.2, 0.45)
+            // 亮,但和海水一样缺红的,是礁石后面、洞口外面的海水,不是水面。除了水面就看不见海水的,没有水色可调,硬调白鱼会发蓝
+            let aqua = px.indices.map { max(rest[$0], ramp(r0 - r[$0], 0.2, 0.5)) }
+            let seen = mix(1, ramp(mean(zip(aqua, detail).map { $0 * (1 - $1) }), 0.08, 0.2), surface)
+            area = seen * ramp(mean(open, up.map { ramp($0, 0.7, 0.8) }), 0.2, 0.45)
             for i in open.indices { open[i] = open[i] * (0.15 + 0.85 * ramp(up[i], 0.25, 0.6)) + 1e-9 }
+            guard log || Polar(mean(before, open)).h < 225 else { return nil }  // 普通画面,水已经是蓝的:本来就好看,或者是调好的成品,别动
+            for i in open.indices { open[i] *= aqua[i] }
             let own = Polar(mean(before, open)), full = interp(own.h, [170, 200, 232], [0.081, 0.089, 0.102])
-            guard log || own.h < 225 else { return nil }  // 普通画面,水已经是蓝的:本来就好看,或者是调好的成品,别动
-            alone = ramp(own.h, 215, 235) * (1 - ramp(mean(detail, bright), 0.12, 0.27)) * (1 - ramp(r0 - mean(r, open), 0.1, 0.5)) * (1 - night)
+            alone = ramp(own.h, 215, 235) * (1 - ramp(mean(detail, bright), 0.12, 0.27)) * (1 - ramp(percentile(steady, 50, lit) - mean(steady, open), 0.1, 0.5)) * (1 - night)
             let hue = mix(interp(own.h, [160, 180, 195, 210, 225, 240, 255], [231, 233, 234, 235, 237, 243, 250]), 232, night)
             let chroma = mix(max(min(simd_clamp(own.c, 0.85 * full, full), 1.4 * own.c), 0.72 * own.c * ramp(own.h, 228, 238)), 0.02, night)
             green = 1 - ramp(own.h, 190, 225)
             (turn, strength) = (twist * area, 1 + (push - 1) * area)
             close = (1 - area) * (1 - night)
             (least, tint) = (mix(0.25, 2, area), mix(0.14, 0.12, close))
-            line = max(min(mean(r, open) + red, -0.25) / max(mean(b, open) + blue, 0.05), -4)
+            seaRed = mean(r, open)
+            // 有阳光就给海水少补点红,不然它会发灰。普通画面的红常常已经到 0,分不出海水和主体,只好都少补,少到亮水面不会变成米色
+            let shine = zip(Y, glow).map { $0 * $1 + 1e-12 }
+            let extra = log ? seen * (mean(steady, open) + red + 0.8) : red + percentile(r, 90, shine) + 0.6 - 0.6 * max(percentile(b, 50, shine) + blue, 0)
+            hold = (sun * (1 - free) * max(extra, 0), sun * min(blue, 0))
+            line = max(min(seaRed + red - hold.r, -0.25) / max(mean(b, open) + blue - hold.b, 0.05), -4)
             sea.light = mean(clean.map(\.y), open)
             let water = light.map(balance)
             (sea.x, sea.y) = (simd_clamp(mean(water.map(\.x), open), -2, -0.25), mean(water.map(\.y), open))
 
-            let median = max(percentile(light.map { luma(clear($0)) }, 50), 1e-6), high = percentile(spots.map { luma(clear($0)) }, 99.5)
+            let after = light.map { luma(clear($0)) }, median = max(percentile(after, 50), 1e-6)
+            // 亮水面可以白掉一些,主体才亮得起来;礁石后面亮着的海水不行
+            let high = mix(percentile(spots.map { luma(clear($0)) }, 99.5), max(percentile(after, 99, rest), percentile(after, 90, aqua)), 0.5 * surface)
             let target = stock.code(middle - 0.015 * ramp(own.h, 205, 225) * (1 - night))  // 蓝水深一点才好看
             exposure = simd_clamp(min(stock.curve.light(target) / median, 1.6 * stock.curve.light(white) / high), 0.2, 8)
             pivot = stock.curve.code(median * exposure)
@@ -346,8 +370,8 @@ private struct Grade {
     /// 去雾和白平衡,在场景光里做。x = ln(红/绿),y = ln(蓝/绿)
     private func balance(_ light: RGB) -> (x: Double, y: Double, green: Double) {
         let c = simd_max(light - veil, RGB()) + noise
-        let r = Foundation.log(c.x / c.y)
-        var x = r + red, y = Foundation.log(c.z / c.y) + blue
+        let r = Foundation.log(c.x / c.y), watery = stock.lut == nil ? 1 : 1 - ramp(r - seaRed, 0.3, 0.9)  // 隔的水越少,红剩得越多:海水之间多半差不到 0.4,近处的脸差 0.7 以上
+        var x = r + red - hold.r * watery, y = Foundation.log(c.z / c.y) + blue - hold.b * watery
         let shot = (x: x, y: y)
         // 比主体还不缺红、又偏蓝的,是粉色紫色的东西。红补过头会变成假的紫红,收一收;红本来就是真的(不用怎么补),少收。夜里红补得多的,那是灯前的水,不收
         let pink = ramp(r - neutral.r, 0, 0.3) * ramp(y - neutral.b, 0, 0.1) * (1 - 0.5 * free) * (1 - night * (1 - free))
@@ -373,13 +397,16 @@ private struct Grade {
     private func clear(_ light: RGB) -> RGB {
         var (x, y, bright) = balance(light)
         let water = simd_clamp(x / sea.x, 0, 1), near = strength < 1 ? min(2.5 * water, 1) : water  // 收淡的时候,隔着水的主体一起收,才不会和海水糊成一片
-        x *= 1 + (strength - 1) * near
+        // 抬头拍时,不比开阔海水暗的水是照到了太阳的,本来就偏青。照深处的蓝去调会发灰发紫:所以多留颜色,蓝封顶,也不拉回灰。水色本来就要收得很淡、加得很浓的不做,不然会多出一块青斑
+        let lit = surface * area * ramp(strength, 0.3, 0.7) * (1 - ramp(strength, 0.8, 1.2)) * ramp(bright / sea.light, 0.7, 1.2)
+        x *= 1 + (strength - 1) * near + 0.65 * lit * water
         y += turn * water
         // 灰东西隔着水看,颜色总在「灰」到「水色」的一条线上。不在线上的:亮的是白肚皮、沙子,拉回灰;暗的是远处,拉向水色
         let end = (x: min(sea.x * strength, -0.25), y: max(sea.y + turn, 0.05)), bend = expm1(end.y) / -expm1(end.x)
+        y -= lit * max(y - 0.7 * min(x, 0) * end.y / end.x, 0)
         let on = (x: Foundation.log(max(1 - expm1(max(y, 0)) / bend, exp(end.x))), y: log1p(-expm1(min(x, 0)) * bend))
         let far = max(1 - ramp(bright / sea.light, 0.6, 1.05), ramp(water, 0.5, 0.9)), cool = far * ramp(y, -0.05, 0.08)
-        let pull = 0.8 * area * (1 - own) * (1 - milky) * (1 - ramp(y, 1.1 * end.y, 1.6 * end.y + 0.1)) * (1 - ramp(x, 0, 0.15))  // 比水还蓝的、偏红的,是它自己的颜色。白茫茫的水里亮的也是远处,分不出来,不动
+        let pull = 0.8 * (1 - lit * ramp(y, 0.1, 0.3)) * area * (1 - own) * (1 - milky) * (1 - ramp(y, 1.1 * end.y, 1.6 * end.y + 0.1)) * (1 - ramp(x, 0, 0.15))  // 比水还蓝的、偏红的,是它自己的颜色。白茫茫的水里亮的也是远处,分不出来,不动
         let hidden = pull * cool * green * min(pow(simd_clamp(x / end.x, 0.001, 1), -0.4) - 1, 0.8)      // 绿水盖住的远处的蓝,还回来一点
         if y < on.y {  // 偏绿
             x += pull * max(on.x - x, 0) * (1 - far) * ramp(y, -0.2, -0.05)
