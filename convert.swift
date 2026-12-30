@@ -118,10 +118,12 @@ private func writeMovie(_ asset: AVAsset, look: Look?, stillAt: CMTime, id: Stri
     guard writer.status == .completed else { throw reader.error ?? writer.error ?? Failure("视频写入失败") }
 }
 
-/// 调过色的画面要重新编码:10-bit HEVC,目标码率不低于原片;编不了 HEVC 的老 Mac 用 H.264
+/// 调过色的画面要重新编码:10-bit HEVC,编不了 HEVC 的老 Mac 用 H.264。目标码率不低于原片,但 4K 封顶 58 Mbps(放大也看不出差别):
+/// 再高编码器就标成 HEVC 6.1 级,而 iPhone 12、15 Pro 报给系统的上限是 6.0 级,会被当成放不了的文件。iPhone 自己拍的 4K60 也在 60 以内
 private func encoding(_ track: AVAssetTrack, for writer: AVAssetWriter) -> [String: Any] {
     let size = track.naturalSize, fps = track.nominalFrameRate > 0 ? track.nominalFrameRate : 30
-    let bitRate = max(track.estimatedDataRate, 0.15 * Float(size.width * size.height) * fps)
+    let pixels = Float(size.width * size.height), most: Float = pixels > 16_000_000 ? .infinity : 58_000_000  // 8K 本来就是 6.0 级
+    let bitRate = min(max(track.estimatedDataRate, 0.15 * pixels * fps), most)
     let hevc: [String: Any] = [
         AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: size.width, AVVideoHeightKey: size.height,
         AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitRate, AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel],
