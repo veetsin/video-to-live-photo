@@ -1,5 +1,6 @@
 #!/bin/bash
-# 端到端验收:照 README 装一遍,真转两个视频(一个普通、一个青绿的假水下),确认照片图库里多了两张实况照片,水下那张调过色。
+# 端到端验收:照 README 装一遍,真转两个视频(一个普通、一个青绿的假水下),确认照片图库里多了两张实况照片,水下那张调过色;
+# 再用「只存成视频 + 缩小」的选项转一次,确认多出来的是一个缩小了的视频。
 # 会改系统权限库、往图库里塞东西,所以只准在 CI 的一次性虚拟机上跑。
 [ "${CI:-}" = true ] || { echo "只能在 CI 上跑"; exit 1; }
 set -euo pipefail
@@ -54,3 +55,19 @@ while read -r photo; do
   board=1
 done <<<"$covers"
 [ "$board" = 1 ]
+
+# 选项:只存成视频,短边缩到 360。命令行给的选项只在启动时读,所以先把还开着的 App 关掉
+pkill -x video-to-live-photo || true
+sleep 2
+live="$(count)"
+videos() { sqlite3 "file:$library/database/Photos.sqlite?mode=ro" "SELECT $1 FROM ZASSET WHERE ZKIND = 1" 2>/dev/null || echo 0; }
+open -a "$app" sample-underwater.mp4 --args -video YES -side 360
+for _ in $(seq 90); do
+  [ "$(videos 'min(min(ZWIDTH, ZHEIGHT))')" = 360 ] && break
+  sleep 1
+done
+sleep 5
+screencapture -x shots/3-video.png
+echo "图库里的视频:$(videos 'count(DISTINCT ZUUID)') 个,短边 $(videos 'min(min(ZWIDTH, ZHEIGHT))');实况照片还是 $(count) 张"
+[ "$(videos 'min(min(ZWIDTH, ZHEIGHT))')" = 360 ]
+[ "$(count)" = "$live" ]

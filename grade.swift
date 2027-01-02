@@ -39,7 +39,7 @@ final class Look {
     private let cube = CIFilter(name: "CIColorCube")!
     private let deepen: Bool, slip: RGB
 
-    /// 不需要调色的画面(HDR、普通的 8-bit 视频)返回 nil
+    /// 不需要调色的画面返回 nil:HDR,以及看不出是水下、也不是 D-Log M 的
     init?(for asset: AVAsset) {
         guard let track = asset.tracks(withMediaType: .video).first, !track.hasMediaCharacteristic(.containsHDRVideo),
               let format = track.formatDescriptions.first else { return nil }
